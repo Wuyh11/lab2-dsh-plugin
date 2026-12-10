@@ -27,7 +27,7 @@ npm test          # run unit & mock-Cordis integration tests
   - **NEVER** hardcode or commit API keys (`DEEPSEEK_API_KEY`), tokens, or `.env` files.
   - **ALWAYS** redact sensitive keys (e.g., `apiKey`, `token`, `authorization`, `password`, `secret`) before storing or exporting tool arguments in JSON/Markdown/HTML reports!
 - **Strict Typing & Testing**: NEVER use `any`, `@ts-ignore`, or `test.skip`. Every detector rule (dead-loop, budget limit, context warning) MUST have deterministic unit tests.
-- **Git Discipline**: NEVER commit directly to `main` or run `git push --force`. Use `feat/<module>`, `fix/<issue>`, `docs/<topic>`.
+- **Git Discipline**: NEVER commit directly to `main` or run `git push --force`. Always work on a separate branch.
 
 ## 4. Living Rules & AI Audit Log
 
