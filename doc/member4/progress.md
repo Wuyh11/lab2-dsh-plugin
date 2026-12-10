@@ -1,7 +1,8 @@
 # 成员 4 进度
 
 状态：IN_PROGRESS
-当前计划项：D1-R1/R2 完成，D1-R3 验证与交付中
+当前计划项：D1-R1/R2/R3 完成，等待后续时段继续
+已通过门槛：D1（模拟快照下 Markdown/JSON）
 基线：376dab7f1a60e9699c439809b66d72dadac2dfcd
 分支：feat/member4-reporters-tools
 起止：2026-12-10 至 2026-12-13，Asia/Shanghai
@@ -14,4 +15,6 @@
 - 真实 DSH 验收：未执行。
 - 定时任务：待首轮验证与推送成功后创建。
 - D1-R2：MarkdownReporter、四组固定 fixture、脱敏依赖注入完成；8 项专项测试通过，测试文件严格类型检查通过。
-- 下一项：提交 JSON 报告及 D1 完整验证记录、推送并启用调度。
+- D1-R3：JsonReporter 完成；build/check 退出 0，11 项测试通过，0 跳过；MD/JSON 构建产物成功渲染四组固定样例。
+- 推送：本次 JSON 增量提交后核验；回执记录实际 SHA，不把计划上传写成已上传。
+- 下一项：今晚检查接口进展和必要回归；12 月 11 日 D2 离线 HTML 时间线。具体证据见 verification.md。
