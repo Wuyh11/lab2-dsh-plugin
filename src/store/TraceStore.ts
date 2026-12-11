@@ -58,11 +58,26 @@ export class TraceStore {
     const state = this.getOrCreate(span.sessionId);
     // Copy and sanitize at the storage boundary; callers cannot mutate retained records afterward.
     const stored: TraceSpan = {
-      ...span,
+      spanId: span.spanId,
+      sessionId: span.sessionId,
+      turnIndex: span.turnIndex,
+      kind: span.kind,
       name: safeText(span.name),
+      startedAt: span.startedAt,
+      durationMs: span.durationMs,
+      status: span.status,
+      ...(span.costUsd === undefined ? {} : { costUsd: span.costUsd }),
+      ...(span.argsHash === undefined ? {} : { argsHash: span.argsHash }),
       ...(span.argsPreview === undefined ? {} : { argsPreview: safeText(span.argsPreview) }),
       ...(span.errorMessage === undefined ? {} : { errorMessage: safeText(span.errorMessage) }),
-      ...(span.usage === undefined ? {} : { usage: { ...span.usage } }),
+      ...(span.usage === undefined ? {} : { usage: {
+        inputTokens: span.usage.inputTokens,
+        outputTokens: span.usage.outputTokens,
+        ...(span.usage.cacheHitTokens === undefined
+          ? {} : { cacheHitTokens: span.usage.cacheHitTokens }),
+      } }),
+      ...(span.outputTokensEstimate === undefined
+        ? {} : { outputTokensEstimate: span.outputTokensEstimate }),
     };
     state.spans.push(stored);
     if (state.spans.length > this.maxSpansPerSession) state.spans.shift();
@@ -108,7 +123,13 @@ export class TraceStore {
 
   recordAlert(alert: AlertEvent): void {
     const state = this.getOrCreate(alert.sessionId);
-    state.alerts.push({ ...alert, message: safeText(alert.message) });
+    state.alerts.push({
+      timestamp: alert.timestamp,
+      sessionId: alert.sessionId,
+      level: alert.level,
+      rule: alert.rule,
+      message: safeText(alert.message),
+    });
     if (state.alerts.length > this.maxSpansPerSession) state.alerts.shift();
     state.startedAt = Math.min(state.startedAt ?? alert.timestamp, alert.timestamp);
     state.updatedAt = Math.max(state.updatedAt ?? alert.timestamp, alert.timestamp);
