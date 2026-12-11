@@ -142,3 +142,28 @@ export function hashArgs(args: unknown): string {
   const canonical = JSON.stringify(canonicalize(sanitized)) ?? 'undefined';
   return createHash('sha256').update(canonical).digest('hex');
 }
+
+const CJK_CHAR_PATTERN = /[\u3400-\u9fff\uf900-\ufaff]/u;
+
+export function estimateTextTokens(input: unknown): number {
+  if (input === undefined || input === null) {
+    return 0;
+  }
+  const sanitized = redactSensitive(input);
+  const text =
+    typeof sanitized === 'string' ? sanitized : (JSON.stringify(canonicalize(sanitized)) ?? '');
+  if (text.length === 0) {
+    return 0;
+  }
+
+  let cjkCount = 0;
+  let otherCount = 0;
+  for (const ch of text) {
+    if (CJK_CHAR_PATTERN.test(ch)) {
+      cjkCount += 1;
+    } else {
+      otherCount += 1;
+    }
+  }
+  return Math.max(1, Math.ceil(cjkCount / 1.5 + otherCount / 4));
+}
