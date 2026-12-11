@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_MODEL_PRICING,
@@ -6,6 +8,7 @@ import {
   REDACTED_PLACEHOLDER,
   apply,
   createArgsPreview,
+  estimateTextTokens,
   hashArgs,
   name,
   redactSensitive,
@@ -210,4 +213,35 @@ test('apply preserves tool results on collector post-error and preserves real to
     },
     /ENOENT/,
   );
+});
+
+test('estimateTextTokens handles empty, ASCII, CJK, and structured payloads safely', () => {
+  assert.equal(estimateTextTokens(undefined), 0);
+  assert.equal(estimateTextTokens(null), 0);
+  assert.equal(estimateTextTokens(''), 0);
+
+  const asciiEstimate = estimateTextTokens('hello world from dsh-profiler');
+  assert.ok(asciiEstimate >= 6 && asciiEstimate <= 12);
+
+  const cjkEstimate = estimateTextTokens('检测工具死循环并自动熔断');
+  assert.ok(cjkEstimate >= 7 && cjkEstimate <= 12);
+
+  const objEstimate = estimateTextTokens({ status: 'ok', apiKey: 'sk-1234567890abcdef' });
+  assert.ok(objEstimate > 0);
+});
+
+test('package.json dsh.bundle.patch points to a valid cordis.patch.yml insert manifest', async () => {
+  const pkgRaw = await readFile(resolve('package.json'), 'utf8');
+  const pkg = JSON.parse(pkgRaw) as {
+    name?: string;
+    dsh?: { bundle?: { patch?: string } };
+  };
+  assert.equal(pkg.name, name);
+  const patchPath = pkg.dsh?.bundle?.patch;
+  assert.equal(patchPath, './cordis.patch.yml');
+
+  const patchRaw = await readFile(resolve(patchPath), 'utf8');
+  assert.match(patchRaw, /^-\s+insert:/m);
+  assert.match(patchRaw, /id:\s*dsh-profiler/);
+  assert.match(patchRaw, /name:\s*['"]?dsh-profiler['"]?/);
 });

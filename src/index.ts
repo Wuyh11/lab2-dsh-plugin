@@ -168,6 +168,7 @@ export { DEFAULT_MODEL_PRICING, DEFAULT_PROFILER_CONFIG, resolveConfig } from '.
 export {
   REDACTED_PLACEHOLDER,
   createArgsPreview,
+  estimateTextTokens,
   hashArgs,
   isSensitiveKey,
   redactSensitive,
