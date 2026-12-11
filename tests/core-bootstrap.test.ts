@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  DEFAULT_MODEL_PRICING,
+  DEFAULT_PROFILER_CONFIG,
+  REDACTED_PLACEHOLDER,
+  apply,
+  createArgsPreview,
+  hashArgs,
+  name,
+  redactSensitive,
+  resolveConfig,
+  type CordisLikeContext,
+  type Disposable,
+  type LlmResponseEvent,
+  type PreToolDecision,
+  type ProfilerToolDefinition,
+  type ToolExecutionEvent,
+} from '../src/index.js';
+
+function createSimpleContext() {
+  const listeners = new Map<string, Set<(...args: readonly unknown[]) => unknown>>();
+  const effects = new Set<() => void>();
+  const registeredTools = new Map<string, ProfilerToolDefinition>();
+  const warnings: string[] = [];
+
+  const ctx: CordisLikeContext = {
+    on(event: string, listener: (...args: readonly unknown[]) => unknown): Disposable {
+      const set = listeners.get(event) ?? new Set();
+      set.add(listener);
+      listeners.set(event, set);
+      return () => {
+        set.delete(listener);
+      };
+    },
+    effect(callback: () => Disposable | void): Disposable {
+      const cleanup = callback();
+      const dispose = (): void => {
+        if (cleanup) {
+          cleanup();
+        }
+        effects.delete(dispose);
+      };
+      effects.add(dispose);
+      return dispose;
+    },
+    tools: {
+      register(tool: ProfilerToolDefinition): Disposable {
+        registeredTools.set(tool.name, tool);
+        return () => {
+          registeredTools.delete(tool.name);
+        };
+      },
+    },
+    logger: {
+      info: () => undefined,
+      warn: (msg: string) => warnings.push(msg),
+      error: () => undefined,
+    },
+  };
+
+  return { ctx, listeners, registeredTools, warnings };
+}
+
+test('resolveConfig merges partial overrides with defaults and validates ranges', () => {
+  const defaults = resolveConfig();
+  assert.deepEqual(defaults, DEFAULT_PROFILER_CONFIG);
+  assert.ok(defaults.pricing['deepseek-chat']);
+  assert.equal(defaults.pricing['deepseek-chat'].inputPerMillion, DEFAULT_MODEL_PRICING['deepseek-chat']!.inputPerMillion);
+
+  const custom = resolveConfig({
+    budget: { maxUsd: 5.0, maxTokens: 100_000 },
+    loopGuard: { maxConsecutiveRepeats: 5 },
+    pricing: {
+      'custom-model': { inputPerMillion: 1.0, outputPerMillion: 2.0 },
+    },
+  });
+  assert.equal(custom.budget.warnUsd, 0.5);
+  assert.equal(custom.budget.maxUsd, 5.0);
+  assert.equal(custom.budget.maxTokens, 100_000);
+  assert.equal(custom.loopGuard.maxConsecutiveRepeats, 5);
+  assert.equal(custom.loopGuard.action, 'deny');
+  assert.ok(custom.pricing['deepseek-chat']);
+  assert.equal(custom.pricing['custom-model']?.outputPerMillion, 2.0);
+
+  assert.throws(() => resolveConfig({ budget: { warnUsd: 3.0, maxUsd: 2.0 } }), RangeError);
+  assert.throws(() => resolveConfig({ loopGuard: { maxConsecutiveRepeats: 0 } }), RangeError);
+  assert.throws(() => resolveConfig({ contextWarningRatio: 1.5 }), RangeError);
+});
+
+test('redactSensitive masks nested secret keys, inline sk- keys, Bearer tokens, and circular refs', () => {
+  const payload: Record<string, unknown> = {
+    apiKey: 'sk-1234567890abcdef',
+    nested: {
+      authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.payload',
+      safe: 'hello world',
+      cmd: 'curl -H "Authorization: Bearer supersecrettoken123" --token=abc123456789 sk-abcdef12345678',
+    },
+  };
+  payload['self'] = payload;
+
+  const redacted = redactSensitive(payload) as Record<string, unknown>;
+  assert.equal(redacted['apiKey'], REDACTED_PLACEHOLDER);
+  assert.equal(redacted['self'], '[Circular]');
+
+  const nested = redacted['nested'] as Record<string, unknown>;
+  assert.equal(nested['authorization'], REDACTED_PLACEHOLDER);
+  assert.equal(nested['safe'], 'hello world');
+  assert.doesNotMatch(String(nested['cmd']), /sk-abcdef/);
+  assert.doesNotMatch(String(nested['cmd']), /supersecrettoken123/);
+  assert.doesNotMatch(String(nested['cmd']), /abc123456789/);
+
+  const preview = createArgsPreview({ query: 'find bug', secret: 'top-secret' }, 80);
+  assert.match(preview, /\[REDACTED\]/);
+  assert.doesNotMatch(preview, /top-secret/);
+});
+
+test('hashArgs is order-independent for object keys and redacts before hashing', () => {
+  const h1 = hashArgs({ a: 1, b: { x: true, y: 'ok' } });
+  const h2 = hashArgs({ b: { y: 'ok', x: true }, a: 1 });
+  assert.equal(h1, h2);
+  assert.equal(h1.length, 64);
+
+  const secretA = hashArgs({ token: 'secret-value-1', query: 'foo' });
+  const secretB = hashArgs({ token: 'secret-value-2', query: 'foo' });
+  assert.equal(secretA, secretB);
+});
+
+test('apply registers reversible hooks, fails open on internal errors, and cleans up on dispose', async () => {
+  assert.equal(name, 'dsh-profiler');
+
+  const disabledHarness = createSimpleContext();
+  const disabledHandle = apply(disabledHarness.ctx, { enabled: false }, {
+    onPreExecute: async () => ({ kind: 'deny', reason: 'should not run' }),
+  });
+  assert.equal(disabledHandle.active, false);
+  assert.equal(disabledHarness.listeners.size, 0);
+
+  const harness = createSimpleContext();
+  let disposed = false;
+
+  const handle = apply(harness.ctx, undefined, {
+    onPreExecute: async () => {
+      throw new Error('guard internal boom');
+    },
+    onLlmResponse: async (_event: LlmResponseEvent) => {
+      throw new Error('collector boom');
+    },
+    tools: [
+      {
+        name: 'profiler_summary',
+        description: 'Return session summary',
+        execute: () => 'ok',
+      },
+    ],
+    onDispose: () => {
+      disposed = true;
+    },
+  });
+
+  assert.equal(handle.active, true);
+  assert.equal(harness.registeredTools.has('profiler_summary'), true);
+
+  const preListeners = [...(harness.listeners.get('tools/pre-execute') ?? [])];
+  assert.equal(preListeners.length, 1);
+  const decision = (await preListeners[0]!(
+    { tool: 'shell_exec', args: { cmd: 'ls' } } satisfies ToolExecutionEvent,
+    async (): Promise<PreToolDecision> => ({ kind: 'allow' }),
+  )) as PreToolDecision;
+  assert.deepEqual(decision, { kind: 'allow' });
+
+  const llmListeners = [...(harness.listeners.get('llm/response') ?? [])];
+  assert.equal(llmListeners.length, 1);
+  await llmListeners[0]!({ model: 'deepseek-chat', durationMs: 120 } satisfies LlmResponseEvent);
+  assert.equal(harness.warnings.length, 2);
+
+  handle.dispose();
+  assert.equal(handle.active, false);
+  assert.equal(disposed, true);
+  assert.equal(harness.registeredTools.size, 0);
+  assert.equal(harness.listeners.get('tools/pre-execute')?.size ?? 0, 0);
+  assert.equal(harness.listeners.get('llm/response')?.size ?? 0, 0);
+});
+
+test('apply preserves tool results on collector post-error and preserves real tool errors', async () => {
+  const harness = createSimpleContext();
+  apply(harness.ctx, undefined, {
+    onToolExecute: async (_exec, next) => {
+      await next();
+      throw new Error('post-processing boom');
+    },
+  });
+
+  const execListener = [...(harness.listeners.get('tools/execute') ?? [])][0]!;
+  const result = await execListener(
+    { tool: 'read_file', args: { path: 'a.ts' } } satisfies ToolExecutionEvent,
+    async () => 'file-content',
+  );
+  assert.equal(result, 'file-content');
+  assert.equal(harness.warnings.length, 1);
+
+  await assert.rejects(
+    async () => {
+      await execListener(
+        { tool: 'read_file', args: { path: 'missing.ts' } } satisfies ToolExecutionEvent,
+        async () => {
+          throw new Error('ENOENT');
+        },
+      );
+    },
+    /ENOENT/,
+  );
+});

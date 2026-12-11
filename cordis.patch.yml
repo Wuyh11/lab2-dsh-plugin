@@ -1,13 +1,16 @@
 # Cordis bundle patch for dsh-profiler
-# Mounted automatically when installed via `dsh plugin add`
-plugins:
-  dsh-profiler:
-    enabled: true
-    # Default thresholds (can be overridden by user profile config)
-    budget:
-      warnUsd: 0.5
-      maxUsd: 2.0
-    loopGuard:
-      maxConsecutiveRepeats: 3
-      action: deny
-    contextWarningRatio: 0.8
+# Mounted automatically into the active profile stack via `dsh plugin add`
+- insert:
+    - id: dsh-profiler
+      name: 'dsh-profiler'
+      config:
+        enabled: true
+        budget:
+          warnUsd: 0.5
+          maxUsd: 2.0
+        loopGuard:
+          maxConsecutiveRepeats: 3
+          action: deny
+        contextWarningRatio: 0.8
+        contextWindowTokens: 128000
+        maxSpansPerSession: 2000
