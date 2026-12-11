@@ -35,6 +35,8 @@ M01/M02/M03、J01/J03、D01/D02/D03/D04 的 D1 范围已通过。J02 已核对 M
 - 空会话、未知费用显示正确；1,000 条数据仅渲染每页 100 条，下一页为 101–200，搜索可找到第 1000 条；本机一次导航并就绪用时 31 ms，仅为模拟样例观测值。
 - pageerror、dialog、外部请求监听均为空。H01–H06 对上述样本通过，不代表所有可能攻击或真实宿主数据均已覆盖。
 
+收尾自查补充：100 条列表时，详情容器位于列表之后，仅 focus({preventScroll:true}) 会使新内容仍在屏幕下方。已在打开时将详情滚入视口，再保留键盘焦点；浏览器增加详情顶部进入 844 高视口的断言。修复后离线浏览器检查、15 项测试、build/check 与测试类型检查均再次通过。
+
 验证脚本位于本地忽略目录 `.member4-local/browser-check.mjs`；运行 `node .member4-local/browser-check.mjs`。依赖使用本机已有 Playwright/Chrome，不修改团队 package。截图和 browser-verification.json 在本机 outputs/member4-day2，样例明确为模拟数据。首次浏览器启动缺少 Playwright bundled browser，改用已安装 Chrome；CSSOM 小数序列化使用 0.0001 百分点（远小于像素）的坐标误差断言。移动端长图截图出现工具拼接重复，改为实际视口截图核查，未将截图异常误记为产品错误。
 
 ## 未执行

@@ -91,6 +91,7 @@ export class HtmlFlamegraphReporter {
         button.setAttribute('aria-expanded','true');
         byId('detail-text').textContent = JSON.stringify({...span,relativeStartMs:span.startedAt-start},null,2);
         byId('detail').hidden = false;
+        byId('detail').scrollIntoView({block:'start'});
         byId('detail-text').focus({preventScroll:true});
       });
     }
