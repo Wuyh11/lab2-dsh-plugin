@@ -1,7 +1,7 @@
 # 成员 4 进度
 
 状态：IN_PROGRESS
-当前计划项：D2-R1/R2/R3 完成，等待工具阶段
+当前计划项：D3-R1 进行中，summary 业务完成；注册/卸载尚未实现
 已通过门槛：D1、D2（模拟快照下三种报告，真实浏览器离线验证）
 基线：376dab7f1a60e9699c439809b66d72dadac2dfcd
 分支：feat/member4-reporters-tools
@@ -19,4 +19,5 @@
 - 推送：D1 功能提交 22b5b18a73807960aa2b95cdd5188f04d50b29fc 已上传，ls-remote 与本地 SHA 一致；调度落地记录随后提交。
 - D2：HtmlFlamegraphReporter 完成；15 项测试、build/check、测试类型检查通过。Chrome 离线验证桌面/窄屏、筛选、键盘、注入文本、1,000 条分页通过，未发起外部请求。全部样例为模拟数据。
 - 网络：D1 晚间查询 DNS 超时/EOF，未改变已推送成果；D2 有限重试后 main fetch 成功。后续推送仍按实际结果记录。
-- 下一项：D2 后续时点只处理新问题/共享接口变化，不凑提交；D3 实现 summary/export/reset。具体证据见 verification.md。
+- D3 首个增量：ProfilerTools.summary 通过可信上下文获取一次快照，校验会话一致性，返回 Markdown 或固定安全错误；5 项新测试通过，总计 20 项通过。
+- 下一项：确认真实宿主注册 API，实现工具注册/卸载、export、安全文件 IO、统一 reset；D3 门槛尚未通过。具体证据见 verification.md。

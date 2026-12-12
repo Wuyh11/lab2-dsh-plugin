@@ -33,3 +33,9 @@ D2 已确认 main 提供 `redactSensitive(input: unknown): unknown`。适配字�
 5. 可信 sessionId 来源、工具 register/disposer、诊断工具被拦截时的策略与用户授权的 reset 语义。
 
 这些事项只记录交接，没有自动给队友发送评论/Issue。接口未就绪期间独立报告开发继续。
+
+## D3 summary 业务边界
+
+`ProfilerTools(reader, sanitizeText, now?)` 接收 `getSessionSnapshot(sessionId)` 端口。`summary({ sessionId })` 的上下文必须由可信宿主提供，不接受模型参数指定会话。调用前捕获 sessionId；异步读取后验证快照属于同一会话，再同步渲染。reader 负责提供一致性快照。
+
+结果是本模块业务联合类型：成功 `{ ok: true, markdown, exportedAt }`，失败 `{ ok: false, code, message }`。它不是已经验证的 DSH 工具返回 schema；宿主适配时须转换为实际协议。注册、文件导出和统一 reset 尚未实现，不把 summary 业务方法称为已注册工具。
