@@ -38,4 +38,18 @@ D2 已确认 main 提供 `redactSensitive(input: unknown): unknown`。适配字�
 
 `ProfilerTools(reader, sanitizeText, now?)` 接收 `getSessionSnapshot(sessionId)` 端口。`summary({ sessionId })` 的上下文必须由可信宿主提供，不接受模型参数指定会话。调用前捕获 sessionId；异步读取后验证快照属于同一会话，再同步渲染。reader 负责提供一致性快照。
 
-结果是本模块业务联合类型：成功 `{ ok: true, markdown, exportedAt }`，失败 `{ ok: false, code, message }`。它不是已经验证的 DSH 工具返回 schema；宿主适配时须转换为实际协议。注册、文件导出和统一 reset 尚未实现，不把 summary 业务方法称为已注册工具。
+结果是本模块业务联合类型：成功 `{ ok: true, markdown, exportedAt }`，失败 `{ ok: false, code, message }`。它不是已经验证的 DSH 工具返回 schema；宿主适配时须转换为实际协议。注册和统一 reset 尚未实现，不把业务方法称为已注册工具。
+
+## D3 文件导出边界
+
+第四构造参数可注入 ReportFileWriter。`exportReport(context, {format, path?})` 只接受 md/json/html，生成完整内容后调用 writer，成功返回相对路径、格式、UTF-8 字节数、固定时钟导出时间。未配置 writer 明确返回 EXPORT_NOT_READY。默认名称使用随机 UUID，不包含会话 ID。路径参数必须为匹配扩展名的相对文件名，不支持绝对路径、反斜线、冒号、控制字符、空路径段或点路径段。
+
+`LocalReportFileWriter(root)` 仅用于明确的本机导出根，根及中间目录必须已存在；不自动建目录、不改变 cwd。宿主应配置专用 reports 目录，远程工作区必须注入批准的远程文件服务，不能使用本机 writer。根和相对父路径上的符号链接被拒绝；按 realpath/relative 确认目录范围，最终文件独占发布。
+
+写入先在目标父目录创建随机 0600 临时文件，完整写入关闭后用 hard link 原子发布，已有文件/符号链接/目录不会被覆盖。成功或失败后删除自己的临时文件。文件系统不支持 hard link 时明确失败，无不安全覆盖退路。不保证突然断电后的持久性；若操作系统拒绝临时清理，返回失败但可能已有完整目标及残留临时文件，不能声称回滚成功。并发普通导出已验证；不宣称防御本地恶意进程在检查后替换父目录的竞态，可信根应限制其他写入者。
+
+## 成员 2 存储接口核对（D3）
+
+已只读读取 origin/member2 `b33e5f1e352bbec98e3a7da2342daa6982fb90ea` 的 TraceStore：getSessionSnapshot 同步复制 spans/usage/alerts；累积计数覆盖全历史，数组只保留最近记录，无 droppedSpans 元数据。报告继续只汇总保留 spans，不混用累计字段。代码注释明确 cache 已包含于 input，支持当前统计口径。该分支尚未合入本个人分支。
+
+其 resetSession 仅删除 store 的 session，未包含守卫状态或 generation/epoch；不能直接充当本任务的统一 resetter。正式接入口仍需团队提供协调器。main 本轮 fetch 仍为 b98dd21，未见新合并的存储实现。
