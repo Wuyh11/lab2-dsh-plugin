@@ -1,7 +1,7 @@
 # 成员 4 进度
 
 状态：IN_PROGRESS
-当前计划项：summary 和 export 业务完成；注册/卸载与统一 reset 尚未实现
+当前计划项：D3 三工具业务与版本化宿主适配完成；统一 reset 的真实协调器和 DSH 装配待联调
 已通过门槛：D1、D2（模拟快照下三种报告，真实浏览器离线验证）
 基线：376dab7f1a60e9699c439809b66d72dadac2dfcd
 分支：feat/member4-reporters-tools
@@ -21,4 +21,6 @@
 - 网络：D1 晚间查询 DNS 超时/EOF，未改变已推送成果；D2 有限重试后 main fetch 成功。后续推送仍按实际结果记录。
 - D3 首个增量：ProfilerTools.summary 通过可信上下文获取一次快照，校验会话一致性，返回 Markdown 或固定安全错误；5 项新测试通过，总计 20 项通过。
 - D3 导出增量：三格式真实临时目录写入、相对路径约束、原子不覆盖发布与 IO 失败处理完成；27 项测试及 build/check、测试类型检查通过。已只读核对成员 2 快照，发现其 reset 仅清 store，记录统一 reset 缺项。
-- 下一项：确认真实宿主注册 API，实现工具注册/卸载、export、安全文件 IO、统一 reset；D3 门槛尚未通过。具体证据见 verification.md。
+- D3 reset/生命周期增量：按已安装 DSH 0.2.1-rc.3 源码核对原始注册 schema、输出协议和 agent.session.id；实现统一协调器注入、可信授权、失败传播、注册回滚、可逆卸载与取消。38 项测试及 build/check、严格测试类型检查通过。真实宿主仍未加载验收。
+- 成员 3 新分支 e449cb9 已提供 store/guards reset，但在途隔离、预算重置授权与原子性待确认，不能直接冒充最终协调器。
+- 下一项：D4 安全同步 main，核对正式类型/脱敏器与队友接口，完成回归和交接。D3 本地业务已通过；真实统一 reset 和宿主联调门槛尚未通过。具体证据见 verification.md。

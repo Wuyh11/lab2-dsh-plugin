@@ -14,11 +14,54 @@ export interface ProfilerSessionReader {
 /** Must be supplied by the trusted host adapter, never copied from model arguments. */
 export interface ProfilerInvocationContext {
   readonly sessionId: string;
+  readonly signal?: AbortSignal;
 }
 
 export type ProfilerSummaryResult =
   | { readonly ok: true; readonly markdown: string; readonly exportedAt: string }
   | { readonly ok: false; readonly code: 'INVALID_SESSION' | 'SUMMARY_FAILED'; readonly message: string };
+
+/** The coordinator owns atomic store/guard reset and stale in-flight event isolation.
+ * It must preserve budget policy or enforce a separately approved budget reset.
+ * A TraceStore.resetSession alone does not implement this semantic contract.
+ */
+export interface SessionResetter {
+  resetSession(sessionId: string, signal?: AbortSignal): void | Promise<void>;
+}
+export interface ProfilerResetDependencies {
+  readonly coordinator: SessionResetter;
+  /** Trusted host policy/approval only; never derive permission from tool arguments. */
+  readonly authorize: (context: ProfilerInvocationContext) => boolean | Promise<boolean>;
+}
+export type ResetResult =
+  | { readonly ok: true; readonly message: string }
+  | { readonly ok: false; readonly code: 'INVALID_SESSION' | 'RESET_NOT_READY' | 'RESET_DENIED' | 'RESET_FAILED'; readonly message: string };
+
+/** Raw registration shape observed in installed DSH 0.2.1-rc.3, not the team's older mock interface. */
+export interface DshProfilerToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Readonly<Record<string, unknown>>;
+  readonly output: {
+    readonly schema: { readonly type: 'string' };
+    readonly render: (args: unknown, value: string) => { type: 'text'; text: string }[];
+  };
+  readonly execute: (args: unknown, exec: DshProfilerExecution) => Promise<string>;
+}
+export interface DshProfilerExecution {
+  readonly agent?: { readonly session: { readonly id: string } };
+  readonly signal: AbortSignal;
+}
+export type ProfilerDisposer = () => void | Promise<void>;
+export interface DshProfilerHost {
+  readonly tools: { register(definition: DshProfilerToolDefinition): ProfilerDisposer };
+  /** Real tools.register already owns its registration effect; this effect only gates stale references. */
+  effect(callback: () => ProfilerDisposer): ProfilerDisposer;
+}
+export type CleanupResult = { readonly ok: true } | { readonly ok: false; readonly code: 'CLEANUP_FAILED' };
+export type RegistrationResult =
+  | { readonly ok: true; readonly dispose: () => Promise<CleanupResult> }
+  | { readonly ok: false; readonly code: 'ALREADY_REGISTERED' | 'REGISTER_FAILED' | 'ROLLBACK_FAILED' };
 
 export type ReportFormat = 'md' | 'json' | 'html';
 export interface ReportFileWriter {
@@ -72,21 +115,116 @@ export class ProfilerTools {
   private readonly markdown: MarkdownReporter;
   private readonly json: JsonReporter;
   private readonly html: HtmlFlamegraphReporter;
+  private registrationHeld = false;
 
   constructor(
     private readonly reader: ProfilerSessionReader,
     sanitizeText: ReportTextSanitizer,
     private readonly now: () => Date = () => new Date(),
     private readonly writer?: ReportFileWriter,
+    private readonly resetDependencies?: ProfilerResetDependencies,
   ) {
     this.markdown = new MarkdownReporter(sanitizeText);
     this.json = new JsonReporter(sanitizeText);
     this.html = new HtmlFlamegraphReporter(sanitizeText);
   }
 
+  async reset(context: ProfilerInvocationContext): Promise<ResetResult> {
+    const sessionId = context?.sessionId;
+    if (typeof sessionId !== 'string' || !sessionId.trim()) return { ok: false, code: 'INVALID_SESSION', message: '当前调用缺少有效会话。' };
+    if (!this.resetDependencies) return { ok: false, code: 'RESET_NOT_READY', message: '尚未接入统一会话重置协调器和授权策略。' };
+    const captured = Object.freeze({ sessionId, signal: context.signal });
+    try {
+      captured.signal?.throwIfAborted();
+      if (await this.resetDependencies.authorize(captured) !== true) return { ok: false, code: 'RESET_DENIED', message: '当前会话重置未获得可信授权。' };
+      captured.signal?.throwIfAborted();
+      await this.resetDependencies.coordinator.resetSession(sessionId, captured.signal);
+      return { ok: true, message: '当前会话已按协调器策略重置。' };
+    } catch {
+      return { ok: false, code: 'RESET_FAILED', message: '未确认会话重置完成，请检查协调器状态后再重试。' };
+    }
+  }
+
+  /** Installs exactly once per live instance, retaining only this instance's cleanup handles. */
+  async register(host: DshProfilerHost): Promise<RegistrationResult> {
+    if (this.registrationHeld) return { ok: false, code: 'ALREADY_REGISTERED' };
+    this.registrationHeld = true;
+    let active = false;
+    const lifetime = new AbortController();
+    const deactivate = (): void => { active = false; lifetime.abort(); };
+    const disposers: ProfilerDisposer[] = [];
+    let disposal: Promise<CleanupResult> | undefined;
+    const dispose = (): Promise<CleanupResult> => {
+      deactivate();
+      return disposal ??= (async () => {
+        let failed = false;
+        for (const release of disposers.splice(0).reverse()) {
+          try { await release(); } catch { failed = true; }
+        }
+        // Uncertain cleanup retains the registration latch, preventing leaked duplicate tools.
+        if (!failed) this.registrationHeld = false;
+        return failed ? { ok: false, code: 'CLEANUP_FAILED' } : { ok: true };
+      })();
+    };
+    const definitions = [
+      ['profiler_summary', '返回当前会话的 Markdown 诊断摘要。'],
+      ['profiler_export', '导出当前会话的 md/json/html 报告到已配置目录；不覆盖已有文件。'],
+      ['profiler_reset', '经可信宿主授权后重置当前会话；未接入完整协调器时拒绝执行。'],
+    ] as const;
+    try {
+      for (const [name, description] of definitions) {
+        const exporting = name === 'profiler_export';
+        disposers.push(host.tools.register({
+          name, description,
+          parameters: exporting ? {
+            type: 'object', properties: { format: { type: 'string', enum: ['md', 'json', 'html'] }, path: { type: 'string' } },
+            required: ['format'], additionalProperties: false,
+          } : { type: 'object', properties: {}, additionalProperties: false },
+          output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+          execute: async (args, exec) => {
+            if (!active) throw new Error('PROFILER_INACTIVE');
+            // Raw register does not run defineTool's argument validator; validate here as well as declaring schemas.
+            let exportArgs: { format: string; path?: string } = { format: '' };
+            try {
+              if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new Error();
+              const values = args as Record<string, unknown>;
+              if (Object.keys(values).some(key => !(exporting && (key === 'format' || key === 'path')))) throw new Error();
+              if (exporting) {
+                const { format, path } = values;
+                if (typeof format !== 'string' || (path !== undefined && typeof path !== 'string')) throw new Error();
+                exportArgs = { format, path };
+              }
+            } catch { throw new Error('INVALID_ARGUMENTS'); }
+            let result: ProfilerSummaryResult | ExportResult | ResetResult;
+            try {
+              const signal = AbortSignal.any([exec.signal, lifetime.signal]);
+              signal.throwIfAborted();
+              const context = { sessionId: exec.agent?.session.id ?? '', signal };
+              result = name === 'profiler_summary' ? await this.summary(context)
+                : name === 'profiler_reset' ? await this.reset(context)
+                : await this.exportReport(context, exportArgs);
+              signal.throwIfAborted();
+            } catch { throw new Error('PROFILER_EXECUTION_FAILED'); }
+            if (!active) throw new Error('PROFILER_INACTIVE');
+            // The real host catches thrown errors and marks the tool outcome failed.
+            if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
+            return 'markdown' in result ? result.markdown : JSON.stringify(result);
+          },
+        }));
+      }
+      disposers.push(host.effect(() => deactivate));
+      active = true;
+      return { ok: true, dispose };
+    } catch {
+      const cleanup = await dispose();
+      return { ok: false, code: cleanup.ok ? 'REGISTER_FAILED' : 'ROLLBACK_FAILED' };
+    }
+  }
+
   async exportReport(context: ProfilerInvocationContext, args: { readonly format: string; readonly path?: string }): Promise<ExportResult> {
     const sessionId = context?.sessionId;
     if (typeof sessionId !== 'string' || !sessionId.trim()) return { ok: false, code: 'INVALID_SESSION', message: '当前调用缺少有效会话。' };
+    const signal = context.signal;
     const format = args?.format;
     if (format !== 'md' && format !== 'json' && format !== 'html') return { ok: false, code: 'INVALID_EXPORT', message: '请选择 md、json 或 html 格式。' };
     const path = args.path ?? `report-${randomUUID()}.${format}`;
@@ -98,6 +236,7 @@ export class ProfilerTools {
       const exportedAt = this.now().toISOString();
       const reporter = format === 'md' ? this.markdown : format === 'json' ? this.json : this.html;
       const content = reporter.render(snapshot, { exportedAt });
+      signal?.throwIfAborted();
       await this.writer.write(path, content);
       return { ok: true, format, path, bytes: Buffer.byteLength(content, 'utf8'), exportedAt };
     } catch {

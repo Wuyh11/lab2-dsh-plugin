@@ -53,3 +53,61 @@ D2 已确认 main 提供 `redactSensitive(input: unknown): unknown`。适配字�
 已只读读取 origin/member2 `b33e5f1e352bbec98e3a7da2342daa6982fb90ea` 的 TraceStore：getSessionSnapshot 同步复制 spans/usage/alerts；累积计数覆盖全历史，数组只保留最近记录，无 droppedSpans 元数据。报告继续只汇总保留 spans，不混用累计字段。代码注释明确 cache 已包含于 input，支持当前统计口径。该分支尚未合入本个人分支。
 
 其 resetSession 仅删除 store 的 session，未包含守卫状态或 generation/epoch；不能直接充当本任务的统一 resetter。正式接入口仍需团队提供协调器。main 本轮 fetch 仍为 b98dd21，未见新合并的存储实现。
+
+## D3 真实宿主代码核对与注册适配
+
+2026-12-12 只读检查本机已安装 DeepSeek Harness 的 app.asar；没有修改应用、插件配置或调用用户会话。版本 `0.2.1-rc.3`，构建 `be72761ee1a6736ebcdf4f3739363b083ae53c98`，Cordis `4.0.5`。归档内 `dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js` 的 SHA-256 为 `1e53932e7c4213ea24a7d87f06960b7a7702cb21f8a5741c97242b4a470a442a`。
+
+已核对的实际接口：
+
+- `tools.register(definition)` 返回精确注销函数，并自动归入 Cordis 作用域生命周期；同层重复名称抛错。
+- definition 必须有 `output: {schema, render}`。本模块选择规范化 string 输出：summary 为 Markdown，export/reset 为 JSON 字符串；render 返回 text 内容块。
+- 原始 register 接受 JSON Schema；`defineTool` 才额外包装参数验证。本模块无新增宿主依赖，直接给原始 schema 并在 execute 内验证参数。summary/reset 仅接受空对象；export 只接受 format/path。未知字段（包括 sessionId、confirm）被拒绝。
+- 可信会话是 `exec.agent.session.id`，不是旧 Mock 的 `context.sessionId`；不存在 agent 时明确 INVALID_SESSION。执行信号为 `exec.signal`。
+- 宿主 `dispatchToolBody` 捕获 execute 抛错并产生失败结果。因此业务错误在适配层抛固定安全错误，不能将 `{ok:false}` 当宿主成功值返回。
+- 参考内置 `dsh-tool-todo/lib/index.js` 的 output.render/exec.agent.session 用法，以及 Cordis fiber.effect 生命周期实现。
+
+`ProfilerTools.register(host)` 提供上述版本的结构适配边界，**仅通过源码核对和模拟注册器测试，未在真实 DSH 加载执行，也未经过宿主官方声明文件的类型检查**。团队 `CordisLikeContext` 缺少上述 output/agent/signal，不应强制类型转换后冒充兼容；成员 1 需要更新真实入口装配或提供明确桥接。
+
+注册 3 个工具只发生一次，返回可重复调用的异步 dispose。任一注册或生命周期 gate 安装失败，逆序回滚已获注销句柄；每个清理都尝试，即使其他句柄失败。REGISTER_FAILED 表示回滚成功，ROLLBACK_FAILED/CLEANUP_FAILED 表示清理未确认完成，不掩盖错误；此时保留实例注册锁，拒绝再次注册。不会按名称批量清理其他插件工具。宿主自身若吞掉 disposer 异常，本层无法恢复其隐藏结果。
+
+register 已由真实 host 持有清理作用域；额外 `host.effect` 只设置停用标记与取消信号，不重复注册。显式 dispose 和宿主卸载都会禁用旧 execute 引用；等待授权的 reset 和等待读取的 export 在产生副作用之前重新检查信号。已经开始的 IO/协调器事务不能保证撤销；协调器负责响应 signal、完成原子事务，writer 不提供中断已发布文件的承诺。此时工具可能报告失败而副作用已经发生，调用者必须核对状态后重试。
+
+## D3 统一 reset 与授权边界
+
+第五构造参数 `ProfilerResetDependencies` 包含 `coordinator.resetSession(sessionId, signal?)` 和可信 `authorize(context): boolean | Promise<boolean>`。缺少依赖返回 RESET_NOT_READY；授权严格等于 true 才可调用协调器，拒绝返回 RESET_DENIED；授权/协调器异常返回 RESET_FAILED，不回传原始异常。调用前固定会话和取消信号，授权期间会话变化不会改写目标。一次调用最多调用一次协调器，等待其完成后才确认成功。
+
+该结构接口的语义要求是：协调当前会话的 store、循环状态、告警去重，并处理在途事件（generation/epoch 或串行化）；保留预算账本或执行另行明确批准的预算重置。单独的 TraceStore.resetSession 即使结构类型相容也不满足此契约。测试中的 epoch、预算账本保留是**所需接口行为的替身示例**，不是已实现的真实采集器协调。
+
+本轮发现成员 3 分支 `origin/codex/member3-profiler-engine`，SHA `e449cb9f82a8041cc71afabb573f49a65e4aa913`。其 PreExecuteMiddleware.resetSession 已依次清 store/budget/context/loops；诊断三工具排除于其预执行守卫检查。仍不能直接接入为最终协调器：
+
+1. 清 store 会重置累计预算，需可信用户授权及团队明确预算策略；不能默认 authorize 总为 true。
+2. 未实现采集器在途事件隔离；旧调用结束后可能重新写入已重置会话。
+3. 跨模块中途异常的原子性/恢复语义尚未确认；需要验证重复 reset 和并发事件。
+4. 采集器是否排除 profiler_* 自身尚需确认，避免 reset 结束立即记录自身 span。
+
+### 给成员 1 的装配顺序（待真实集成，非当前入口已完成）
+
+```ts
+// 仅示意依赖装配；confirmedHost/coordinator/policy 由宿主与模块负责人提供。
+const sanitizeText = (text: string): string => {
+  const result = redactSensitive(text);
+  if (typeof result !== 'string') throw new Error('Invalid sanitizer result');
+  return result;
+};
+const profilerTools = new ProfilerTools(
+  snapshotReader,
+  sanitizeText,
+  () => new Date(),
+  approvedWriter, // 本机专用已存在目录可用 LocalReportFileWriter；远程使用批准服务
+  { coordinator: confirmedCoordinator, authorize: trustedResetPolicy },
+);
+const registration = await profilerTools.register(confirmedHost);
+if (!registration.ok) {
+  // 只记录安全 code；ROLLBACK_FAILED 需检查残留注册。
+  recordSafeFailure(registration.code);
+}
+// host 已自动拥有工具注销句柄；手动关闭可 await registration.dispose() 并检查 ok。
+```
+
+最小交接测试：启动会话 A 的长调用，等待授权后 reset A；再让旧调用结束，A 仍为空、守卫状态按策略重置、预算政策不被无授权绕过；会话 B 完全不变。随后真实调用三个工具，卸载插件并确认工具/监听清空。当前未执行这个真实跨模块测试。
