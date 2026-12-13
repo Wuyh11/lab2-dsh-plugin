@@ -8,6 +8,7 @@ import {
   REDACTED_PLACEHOLDER,
   apply,
   createArgsPreview,
+  createDefaultRuntime,
   estimateTextTokens,
   hashArgs,
   name,
@@ -20,6 +21,7 @@ import {
   type ProfilerToolDefinition,
   type ToolExecutionEvent,
 } from '../src/index.js';
+import { MockCordisContext } from './helpers/MockCordisContext.js';
 
 function createSimpleContext() {
   const listeners = new Map<string, Set<(...args: readonly unknown[]) => unknown>>();
@@ -244,4 +246,95 @@ test('package.json dsh.bundle.patch points to a valid cordis.patch.yml insert ma
   assert.match(patchRaw, /^-\s+insert:/m);
   assert.match(patchRaw, /id:\s*dsh-profiler/);
   assert.match(patchRaw, /name:\s*['"]?dsh-profiler['"]?/);
+});
+
+test('apply wires default TraceStore, collectors, pricing, and guards end-to-end', async () => {
+  const ctx = new MockCordisContext();
+  const handle = apply(ctx, {
+    budget: { warnUsd: 0.2, maxUsd: 0.5 },
+    loopGuard: { maxConsecutiveRepeats: 3, action: 'deny' },
+    contextWarningRatio: 0.8,
+    contextWindowTokens: 1_000_000,
+  });
+
+  assert.equal(handle.active, true);
+  assert.equal(ctx.listenerCount(), 3);
+  assert.ok(handle.getSessionSnapshot);
+  assert.ok(handle.resetSession);
+
+  // 1. LLM response records accurate cost & triggers context bloat warning
+  await ctx.llmResponse({
+    sessionId: 'sess-1',
+    turnIndex: 0,
+    model: 'deepseek-chat',
+    durationMs: 420,
+    usage: { inputTokens: 850_000, cacheHitTokens: 250_000, outputTokens: 20_000 },
+  });
+
+  const afterLlm = handle.getSessionSnapshot('sess-1');
+  assert.equal(afterLlm.turnCount, 1);
+  assert.equal(afterLlm.totalInputTokens, 850_000);
+  assert.equal(afterLlm.totalCacheHitTokens, 250_000);
+  assert.equal(afterLlm.latestContextTokens, 850_000);
+  assert.ok(Math.abs(afterLlm.totalCostUsd - 0.2015) < 1e-9);
+
+  // 2. Repeated identical tool calls trigger budget warn + context warn, then 3rd call is denied by loop-guard
+  const toolExec: ToolExecutionEvent = {
+    sessionId: 'sess-1',
+    turnIndex: 0,
+    tool: 'web_search_api',
+    args: { q: 'cordis', apiKey: 'sk-secretkey123456789' },
+  };
+  let realExecutions = 0;
+  const runTool = async (): Promise<string> => {
+    realExecutions += 1;
+    return 'search-ok';
+  };
+
+  assert.equal(await ctx.execute(toolExec, runTool), 'search-ok');
+  assert.equal(await ctx.execute(toolExec, runTool), 'search-ok');
+  const blocked = (await ctx.execute(toolExec, runTool)) as PreToolDecision;
+  assert.equal(blocked.kind, 'deny');
+  assert.equal(realExecutions, 2);
+
+  const afterLoop = handle.getSessionSnapshot('sess-1');
+  assert.equal(afterLoop.toolCallCount, 2);
+  assert.equal(afterLoop.toolBlockedCount, 1);
+  assert.ok(afterLoop.alerts.some((a) => a.rule === 'budget-limit' && a.level === 'warn'));
+  assert.ok(afterLoop.alerts.some((a) => a.rule === 'context-bloat' && a.level === 'warn'));
+  assert.ok(afterLoop.alerts.some((a) => a.rule === 'loop-guard' && a.level === 'block'));
+  assert.doesNotMatch(JSON.stringify(afterLoop), /sk-secretkey/);
+
+  // 3. Reset clears store and guard state so calls are allowed again
+  handle.resetSession('sess-1');
+  assert.equal(handle.getSessionSnapshot('sess-1').spans.length, 0);
+  assert.equal(await ctx.execute(toolExec, runTool), 'search-ok');
+  assert.equal(realExecutions, 3);
+
+  // 4. Exceeding maxUsd blocks normal tools but keeps profiler_* diagnostic tools allowed
+  await ctx.llmResponse({
+    sessionId: 'sess-1',
+    turnIndex: 1,
+    model: 'deepseek-reasoner',
+    durationMs: 300,
+    usage: { inputTokens: 1_000_000, outputTokens: 100_000 },
+  });
+  const budgetBlocked = (await ctx.execute({ sessionId: 'sess-1', tool: 'shell_exec' }, runTool)) as PreToolDecision;
+  assert.equal(budgetBlocked.kind, 'deny');
+  const diagAllowed = await ctx.preExecute({ sessionId: 'sess-1', tool: 'profiler_summary' });
+  assert.deepEqual(diagAllowed, { kind: 'allow' });
+
+  // 5. Dispose removes all listeners cleanly
+  handle.dispose();
+  assert.equal(handle.active, false);
+  assert.equal(ctx.listenerCount(), 0);
+});
+
+test('createDefaultRuntime exposes store and components for host/tool composition', () => {
+  const runtime = createDefaultRuntime(resolveConfig());
+  assert.ok(runtime.store);
+  assert.ok(runtime.pricing);
+  assert.ok(runtime.toolCollector);
+  assert.ok(runtime.llmCollector);
+  assert.ok(runtime.preExecute);
 });
