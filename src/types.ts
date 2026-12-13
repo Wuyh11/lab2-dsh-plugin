@@ -189,11 +189,15 @@ export interface ProfilerRuntimeModules {
   ) => Promise<unknown>;
   readonly onLlmResponse?: (event: LlmResponseEvent) => void | Promise<void>;
   readonly tools?: readonly ProfilerToolDefinition[];
+  readonly getSessionSnapshot?: (sessionId: string) => SessionSnapshot;
+  readonly resetSession?: (sessionId: string) => void;
   readonly onDispose?: () => void;
 }
 
 export interface ProfilerHandle {
   readonly config: ProfilerConfig;
   readonly active: boolean;
+  readonly getSessionSnapshot?: (sessionId: string) => SessionSnapshot;
+  readonly resetSession?: (sessionId: string) => void;
   readonly dispose: Disposable;
 }
