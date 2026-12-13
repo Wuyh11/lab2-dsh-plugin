@@ -72,10 +72,10 @@ EACCES、ENOSPC（实际临时文件先写入 partial 再模拟失败）、link 
 
 `node .member4-local/browser-check-day4.mjs` 退出 0：Chrome 158.0.8127.108、offline、1280/390 宽度，重验 D2 的坐标、筛选、键盘、详情滚动、空态/未知、注入文本、1,000 条分页和全量搜索。外部请求/错误/弹窗均为空；大样例一次导航就绪 28 ms，仅为本机模拟观测。查看窄屏和恶意详情截图；详情显示清洗后的字面文本。输出在 outputs/member4-day4，browser-verification.json 保存结果，输入依然非真实会话。
 
-## 未执行
+## 2026-12-13 最终验证（主干 74a5e00）
 
-- 真实 DSH 宿主接入；共享类型与正式脱敏器已整合且全仓核心测试已运行，不能因此将宿主状态标记通过。
-- 三工具的真实宿主注册、reset 与生命周期：本地业务和适配替身已测；正式入口、预算授权、在途事件协调仍待 D4/团队接入。
-- 干净源码导出环境复现、真实跨模块联调和最终交接：D4 后续。main 未自动装配四核心类；单独安装 bundle 不会启用本模块。
+- 将 Git 索引导出到独立空目录，`npm ci`（含 prepare 构建）与 `npm run check` 成功，57 项测试通过，失败与跳过均为 0。`node --import tsx --test tests/member4.*.test.ts` 通过 43 项。
+- `tests/member4.runtime.test.ts` 通过团队 `apply`、真实采集器、TraceStore、守卫和 MockCordisContext 验证三个工具、跨会话隔离、授权重置及卸载。未在真实 DSH 客户端加载。
+- `npm run check` 的类型检查仅覆盖生产源码。额外对测试执行严格类型检查时，已有 `tests/helpers/MockCordisContext.ts:28` 报 TS2394。单独运行 `npx tsc --strict --noEmit --target ES2022 --module NodeNext --skipLibCheck tests/helpers/MockCordisContext.ts` 亦复现。该文件及 `src/types.ts` 与主干无差异。建议成员 5 将 `on` 实现参数扩展为三种具体监听器和通用 Listener 的联合类型，在存储时按事件名区分处理。
 
-整体状态仍为 IN_PROGRESS，不能认定 LOCAL_READY 或 DONE。
+状态：LOCAL_READY。见 [最终交接](handoff.md)。
