@@ -1,40 +1,25 @@
-/** Member 4's minimal read-only boundary; compatible shared types can satisfy it structurally. */
-export interface ReportSpan {
-  readonly spanId: string;
-  readonly sessionId: string;
-  readonly turnIndex: number;
-  readonly kind: 'llm' | 'tool';
-  readonly name: string;
-  readonly startedAt: number;
-  readonly durationMs: number;
-  readonly status: 'ok' | 'error' | 'blocked';
-  readonly usage?: {
-    readonly inputTokens: number;
-    readonly outputTokens: number;
-    /** Subset of inputTokens, not additional tokens. */
-    readonly cacheHitTokens?: number;
-  };
-  readonly costUsd?: number;
-  readonly argsPreview?: string;
-  readonly errorMessage?: string;
-}
+import type { AlertEvent, SessionSnapshot, TraceSpan } from '../types.js';
+import { redactSensitive } from '../redact.js';
 
-export interface ReportAlert {
-  readonly timestamp: number;
-  readonly sessionId: string;
-  readonly level: 'warn' | 'block';
-  readonly rule: 'loop-guard' | 'budget-limit' | 'context-bloat';
-  readonly message: string;
-}
+/** Explicit report field allowlist derived from the team's canonical types. */
+export type ReportSpan = Pick<TraceSpan,
+  'spanId' | 'sessionId' | 'turnIndex' | 'kind' | 'name' | 'startedAt' | 'durationMs'
+  | 'status' | 'usage' | 'costUsd' | 'argsPreview' | 'errorMessage'>;
+export type ReportAlert = AlertEvent;
 
-export interface ReporterSnapshot {
-  readonly sessionId: string;
-  readonly spans: readonly ReportSpan[];
-  readonly alerts: readonly ReportAlert[];
+/** Totals are deliberately recomputed over retained spans, never copied from all-history counters. */
+export type ReporterSnapshot = Pick<SessionSnapshot, 'sessionId' | 'spans' | 'alerts'> & {
   readonly coverage?: {
     readonly retainedSpans: number;
     readonly droppedSpans: number;
   };
+};
+
+/** Approved team sanitizer adapter; callers still explicitly choose and inject it. */
+export function sanitizeReportText(text: string): string {
+  const sanitized = redactSensitive(text);
+  if (typeof sanitized !== 'string') throw new Error('Report text sanitization failed');
+  return sanitized;
 }
 
 export interface ReporterRenderOptions {

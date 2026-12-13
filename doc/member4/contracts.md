@@ -4,7 +4,7 @@
 
 D1 基线 main 376dab7 尚无共享实现，当时仅只读查看成员 1 PR #1 的 b27c4f9。
 
-D2 已 fetch 并核对 origin/main `b98dd2191ad76056cdefb7eeb4ae6f5d279c593e`：PR #1/#2 已合入，包含共享类型、配置、redactSensitive、入口和 estimateTextTokens；本分支尚未合并。此前“未合并”描述仅代表 D1 历史。
+D2 已 fetch 并核对 origin/main `b98dd2191ad76056cdefb7eeb4ae6f5d279c593e`：PR #1/#2 已合入，包含共享类型、配置、redactSensitive、入口和 estimateTextTokens。D4 已用普通 merge 整合到个人分支（e8c3f77），无冲突、没有改写已推送历史；下文 D1–D3 描述保留当时状态。
 
 ## D1 的局部输入边界
 
@@ -38,7 +38,7 @@ D2 已确认 main 提供 `redactSensitive(input: unknown): unknown`。适配字�
 
 `ProfilerTools(reader, sanitizeText, now?)` 接收 `getSessionSnapshot(sessionId)` 端口。`summary({ sessionId })` 的上下文必须由可信宿主提供，不接受模型参数指定会话。调用前捕获 sessionId；异步读取后验证快照属于同一会话，再同步渲染。reader 负责提供一致性快照。
 
-结果是本模块业务联合类型：成功 `{ ok: true, markdown, exportedAt }`，失败 `{ ok: false, code, message }`。它不是已经验证的 DSH 工具返回 schema；宿主适配时须转换为实际协议。注册和统一 reset 尚未实现，不把业务方法称为已注册工具。
+结果是本模块业务联合类型：成功 `{ ok: true, markdown, exportedAt }`，失败 `{ ok: false, code, message }`。它不是已经验证的 DSH 工具返回 schema；D3 后续实现的注册适配将成功值转为 string、失败转为安全异常，详情见下文。真实宿主加载仍未验收。
 
 ## D3 文件导出边界
 
@@ -111,3 +111,13 @@ if (!registration.ok) {
 ```
 
 最小交接测试：启动会话 A 的长调用，等待授权后 reset A；再让旧调用结束，A 仍为空、守卫状态按策略重置、预算政策不被无授权绕过；会话 B 完全不变。随后真实调用三个工具，卸载插件并确认工具/监听清空。当前未执行这个真实跨模块测试。
+
+## D4 共享类型与正式脱敏器整合
+
+ReportSpan 改为团队 TraceSpan 的 Pick 字段白名单，ReportAlert 直接引用 AlertEvent，ReporterSnapshot 基于 SessionSnapshot 的 sessionId/spans/alerts 加可选覆盖信息；没有双重类型断言或虚构共享模块。运行时依旧显式字段投影，不导出 argsHash/outputTokensEstimate，不复制全历史累计统计。
+
+MarkdownReporter.ts 新增 `sanitizeReportText`，调用真实 `redactSensitive` 并验证结果是字符串；三种 reporter 和 ProfilerTools 可显式注入此函数。原有测试清洗器继续用于边界故障测试，新增 shared 专项验证正式清洗器的 sk/Bearer/password 已知模式、Token 数字不被误删、共享快照直接消费。正式清洗器不是任意秘密识别保证；已经被上游截断或不受支持的模式需要脱敏负责人处理。
+
+D4 构建产物和浏览器样例已切换正式清洗器，输入仍是合成 fixture。main 的 apply 仍是接收 modules 的骨架，没有自动构造成员 2/3/4 模块；package 根入口也未导出四个类。因此仅安装当前 bundle 不会自动启用本模块。组长须在 src/index.ts 内装配并按需导出，不可将现有 Mock 工具定义强转为已验证的真实 DSH 定义。
+
+成员 2/3 分支本轮无变化，没有擅自合入未合 main 的队友功能。预算策略、在途隔离、采集排除诊断工具及真实宿主装配仍是最小外部依赖。

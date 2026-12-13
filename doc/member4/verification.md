@@ -60,10 +60,22 @@ EACCES、ENOSPC（实际临时文件先写入 partial 再模拟失败）、link 
 
 实际读取已安装 DSH 0.2.1-rc.3 / Cordis 4.0.5 的工具注册、派发、内置工具与生命周期源码；版本/路径/校验值见 contracts.md。没有启动真实插件，也没有将源码核对当成真实 DSH 验收。未改动宿主或共享入口。
 
+## D4：main 整合与正式依赖验证
+
+2026-12-13 上海 04:04 实际触发，未声称 09:00 已运行。fetch 成功，main 仍 b98dd21；个人分支普通 merge 为 e8c3f77，无冲突。先运行合并后基线 check：45 项通过（既有成员 4 的 38 项 + main 核心 7 项）。
+
+随后报告类型替换为共享类型别名，增加正式脱敏适配与 3 项 shared 测试。build、check、成员 4 严格测试类型检查、diff --check 退出 0；全仓 48 项通过，其中成员 4 专项 41 项，0 跳过。真实 SessionSnapshot 类型 fixture 验证累计 100000 Token 不污染保留记录 1650 Token；sk/Bearer/password 合成秘密在三格式被正式清洗，数字指标保留，argsHash/outputTokensEstimate 不导出。ProfilerTools 能消费共享 reader，但未配置协调器仍 RESET_NOT_READY。
+
+首轮新增测试有 1 项失败：构造共享 fixture 时对象展开保留了旧 coverage，错误期待 null。修正测试为显式投影共享字段后重新运行到 48/48。此为测试样本错误，无生产回归。
+
+直接导入 dist 中四个类，使用正式 sanitizeReportText 对 normal/empty/incomplete/hostile/large 生成 15 份 md/json/html 样例；工具 summary 成功、无协调器 reset 明确拒绝。只有 fixture 通过 tsx 加载，报告器和工具均为构建 JS。
+
+`node .member4-local/browser-check-day4.mjs` 退出 0：Chrome 158.0.8127.108、offline、1280/390 宽度，重验 D2 的坐标、筛选、键盘、详情滚动、空态/未知、注入文本、1,000 条分页和全量搜索。外部请求/错误/弹窗均为空；大样例一次导航就绪 28 ms，仅为本机模拟观测。查看窄屏和恶意详情截图；详情显示清洗后的字面文本。输出在 outputs/member4-day4，browser-verification.json 保存结果，输入依然非真实会话。
+
 ## 未执行
 
-- 真实共享类型、正式脱敏器与 DSH 宿主接入；main 已合入共享实现并只读核对，未整合到个人分支，故本分支 check 不涵盖最新 main 的核心测试。
+- 真实 DSH 宿主接入；共享类型与正式脱敏器已整合且全仓核心测试已运行，不能因此将宿主状态标记通过。
 - 三工具的真实宿主注册、reset 与生命周期：本地业务和适配替身已测；正式入口、预算授权、在途事件协调仍待 D4/团队接入。
-- 干净检出复现、团队最新实现联调和最终交接：D4。
+- 干净源码导出环境复现、真实跨模块联调和最终交接：D4 后续。main 未自动装配四核心类；单独安装 bundle 不会启用本模块。
 
 整体状态仍为 IN_PROGRESS，不能认定 LOCAL_READY 或 DONE。
