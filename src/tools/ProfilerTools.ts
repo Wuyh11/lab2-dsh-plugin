@@ -1,4 +1,5 @@
-import { MarkdownReporter } from '../reporters/MarkdownReporter.js';
+import { MarkdownReporter, sanitizeReportText } from '../reporters/MarkdownReporter.js';
+import type { ProfilerRuntimeModules, ProfilerToolDefinition } from '../types.js';
 import { JsonReporter } from '../reporters/JsonReporter.js';
 import { HtmlFlamegraphReporter } from '../reporters/HtmlFlamegraphReporter.js';
 import { randomUUID } from 'node:crypto';
@@ -166,15 +167,38 @@ export class ProfilerTools {
         return failed ? { ok: false, code: 'CLEANUP_FAILED' } : { ok: true };
       })();
     };
+    try {
+      for (const tool of this.definitions(lifetime.signal, () => active)) {
+        disposers.push(host.tools.register(tool));
+      }
+      disposers.push(host.effect(() => deactivate));
+      active = true;
+      return { ok: true, dispose };
+    } catch {
+      const cleanup = await dispose();
+      return { ok: false, code: cleanup.ok ? 'REGISTER_FAILED' : 'ROLLBACK_FAILED' };
+    }
+  }
+
+  /** Team apply() owns registration and disposal; use the same validation as raw DSH. */
+  runtimeTools(signal: AbortSignal): ProfilerToolDefinition[] {
+    return this.definitions(signal, () => !signal.aborted).map(tool => ({
+      name: tool.name, description: tool.description, parameters: tool.parameters,
+      execute: (args, context) => tool.execute(args, {
+        agent: { session: { id: context.sessionId.trim() } }, signal,
+      }),
+    }));
+  }
+
+  private definitions(lifetime: AbortSignal, isActive: () => boolean): DshProfilerToolDefinition[] {
     const definitions = [
       ['profiler_summary', '返回当前会话的 Markdown 诊断摘要。'],
       ['profiler_export', '导出当前会话的 md/json/html 报告到已配置目录；不覆盖已有文件。'],
       ['profiler_reset', '经可信宿主授权后重置当前会话；未接入完整协调器时拒绝执行。'],
     ] as const;
-    try {
-      for (const [name, description] of definitions) {
+    return definitions.map(([name, description]): DshProfilerToolDefinition => {
         const exporting = name === 'profiler_export';
-        disposers.push(host.tools.register({
+        return {
           name, description,
           parameters: exporting ? {
             type: 'object', properties: { format: { type: 'string', enum: ['md', 'json', 'html'] }, path: { type: 'string' } },
@@ -182,7 +206,7 @@ export class ProfilerTools {
           } : { type: 'object', properties: {}, additionalProperties: false },
           output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
           execute: async (args, exec) => {
-            if (!active) throw new Error('PROFILER_INACTIVE');
+            if (!isActive()) throw new Error('PROFILER_INACTIVE');
             // Raw register does not run defineTool's argument validator; validate here as well as declaring schemas.
             let exportArgs: { format: string; path?: string } = { format: '' };
             try {
@@ -197,7 +221,7 @@ export class ProfilerTools {
             } catch { throw new Error('INVALID_ARGUMENTS'); }
             let result: ProfilerSummaryResult | ExportResult | ResetResult;
             try {
-              const signal = AbortSignal.any([exec.signal, lifetime.signal]);
+              const signal = AbortSignal.any([exec.signal, lifetime]);
               signal.throwIfAborted();
               const context = { sessionId: exec.agent?.session.id ?? '', signal };
               result = name === 'profiler_summary' ? await this.summary(context)
@@ -205,20 +229,13 @@ export class ProfilerTools {
                 : await this.exportReport(context, exportArgs);
               signal.throwIfAborted();
             } catch { throw new Error('PROFILER_EXECUTION_FAILED'); }
-            if (!active) throw new Error('PROFILER_INACTIVE');
+            if (!isActive()) throw new Error('PROFILER_INACTIVE');
             // The real host catches thrown errors and marks the tool outcome failed.
             if (!result.ok) throw new Error(`${result.code}: ${result.message}`);
             return 'markdown' in result ? result.markdown : JSON.stringify(result);
           },
-        }));
-      }
-      disposers.push(host.effect(() => deactivate));
-      active = true;
-      return { ok: true, dispose };
-    } catch {
-      const cleanup = await dispose();
-      return { ok: false, code: cleanup.ok ? 'REGISTER_FAILED' : 'ROLLBACK_FAILED' };
-    }
+        };
+    });
   }
 
   async exportReport(context: ProfilerInvocationContext, args: { readonly format: string; readonly path?: string }): Promise<ExportResult> {
@@ -262,4 +279,48 @@ export class ProfilerTools {
       return { ok: false, code: 'SUMMARY_FAILED', message: '会话摘要生成失败，未修改会话状态。' };
     }
   }
+}
+
+/** Compose with the team's default runtime before passing it to apply(). */
+export function withProfilerTools(
+  runtime: ProfilerRuntimeModules,
+  writer: ReportFileWriter,
+  authorizeReset: ProfilerResetDependencies['authorize'],
+): ProfilerRuntimeModules {
+  const { getSessionSnapshot, resetSession, onToolExecute } = runtime;
+  if (!getSessionSnapshot || !resetSession || !onToolExecute) throw new Error('Incomplete profiler runtime');
+  const lifetime = new AbortController();
+  const pending = new Map<string, number>();
+  const profiler = new ProfilerTools({ getSessionSnapshot }, sanitizeReportText, undefined, writer, {
+    authorize: authorizeReset,
+    coordinator: {
+      resetSession(id) {
+        if (pending.has(id)) throw new Error('Session busy');
+        resetSession(id);
+      },
+    },
+  });
+  const tools = profiler.runtimeTools(lifetime.signal);
+  const names = new Set(tools.map(tool => tool.name));
+  if (runtime.tools?.some(tool => names.has(tool.name))) throw new Error('Profiler tools already configured');
+  return {
+    ...runtime,
+    tools: [...runtime.tools ?? [], ...tools],
+    async onToolExecute(event, next) {
+      if (names.has(event.tool)) return next();
+      const id = event.sessionId?.trim() || 'unknown';
+      pending.set(id, (pending.get(id) ?? 0) + 1);
+      try {
+        return await onToolExecute(event, next);
+      } finally {
+        const remaining = pending.get(id)! - 1;
+        if (remaining) pending.set(id, remaining);
+        else pending.delete(id);
+      }
+    },
+    onDispose() {
+      lifetime.abort();
+      runtime.onDispose?.();
+    },
+  };
 }
