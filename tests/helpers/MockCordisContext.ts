@@ -29,11 +29,11 @@ export class MockCordisContext implements CordisLikeContext {
   on(event: 'tools/execute', listener: ExecuteListener): Disposable;
   on(event: 'llm/response', listener: LlmListener): Disposable;
   on(event: string, listener: Listener): Disposable;
-  on(event: string, listener: Listener): Disposable {
+  on(event: string, listener: (...args: never[]) => unknown): Disposable {
     const group = this.listeners.get(event) ?? new Set<Listener>();
-    group.add(listener);
+    group.add(listener as Listener);
     this.listeners.set(event, group);
-    return () => { group.delete(listener); if (group.size === 0) this.listeners.delete(event); };
+    return () => { group.delete(listener as Listener); if (group.size === 0) this.listeners.delete(event); };
   }
 
   effect(callback: () => Disposable | void): Disposable {

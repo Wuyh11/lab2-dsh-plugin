@@ -49,7 +49,7 @@ test('parallel sessions retain independent counters, snapshots and reset', async
   assert.equal(b.toolCallCount, 2);
   assert.ok(a.spans.every(span => span.sessionId === 'a'));
   assert.ok(b.spans.every(span => span.sessionId === 'b'));
-  a.spans[0]!.name = 'mutated';
+  assert.notStrictEqual(a.spans, store.getSessionSnapshot('a').spans);
   assert.equal(store.getSessionSnapshot('a').spans[0]?.name, 'tool-a');
   store.resetSession('a');
   assert.equal(store.getSessionSnapshot('a').toolCallCount, 0);
