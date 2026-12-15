@@ -27,6 +27,8 @@ node --import tsx examples/run-demo.ts
 
 ![五轮会话的费用、耗时与调用时间线](doc/images/timeline.png)
 
+报告器按原始索引显示轮次（0–4），上表和终端从 1 开始计数。因此时间线的“第 4 轮”对应表中的第 5 轮。
+
 在“调用状态”中选“拦截 blocked”，点击唯一一行。工具未执行，仍能看到阻断原因。清除筛选可回到完整列表。
 
 ![按 blocked 筛选，展开被拦截的 run_tests](doc/images/blocked.png)
