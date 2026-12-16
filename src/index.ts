@@ -219,7 +219,41 @@ export {
   isSensitiveKey,
   redactSensitive,
 } from './redact.js';
+export { HtmlFlamegraphReporter } from './reporters/HtmlFlamegraphReporter.js';
+export { JsonReporter } from './reporters/JsonReporter.js';
+export {
+  MarkdownReporter,
+  sanitizeReportText,
+  type PreparedReport,
+  type ReportAlert,
+  type ReportSpan,
+  type ReportSummary,
+  type ReportTextSanitizer,
+  type ReportToolSummary,
+  type ReporterRenderOptions,
+  type ReporterSnapshot,
+} from './reporters/MarkdownReporter.js';
 export { TraceStore } from './store/TraceStore.js';
+export {
+  LocalReportFileWriter,
+  ProfilerTools,
+  withProfilerTools,
+  type CleanupResult,
+  type DshProfilerExecution,
+  type DshProfilerHost,
+  type DshProfilerToolDefinition,
+  type ExportResult,
+  type ProfilerDisposer,
+  type ProfilerInvocationContext,
+  type ProfilerResetDependencies,
+  type ProfilerSessionReader,
+  type ProfilerSummaryResult,
+  type RegistrationResult,
+  type ReportFileWriter,
+  type ReportFormat,
+  type ResetResult,
+  type SessionResetter,
+} from './tools/ProfilerTools.js';
 export type {
   AlertEvent,
   AlertLevel,
