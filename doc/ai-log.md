@@ -31,3 +31,14 @@
   3. 真实 `dsh-llm` 暴露的是 `'llm/stream'` 瀑布流，且 `TokenUsage.inputTokens` 与 `cacheReadTokens` 为分离口径；
   4. `cordis.patch.yml` 初始模板未使用真实 `- insert:` 列表语法。
 - **修正方案与验证结果**：移除错误的顶层 `inject` 导出并改用 `ctx.inject(['tools'], ...)` 延迟注册原生工具；新增 `src/dsh-adapter.ts` 完成真实事件/失败结果/`llm/stream` 分离缓存口径转换，并在 `src/config.ts` 补齐 `dsh` 默认模型 `deepseek-flash` 单价。修正后 `npm run check`（71/71 通过）、`npm run build`、`dsh plugin --profile headless add` 以及基于真实 `@deepseek-ai/cordis` + `dsh-tools` + `dsh-llm` 的端到端联调脚本全部通过。
+
+### [2026-12-16] 离线火焰图驾驶舱升级、实机渲染排版修正与原生工具轮次归属修复（记录人：成员 1 / Wuyh11）
+- **AI 原先的建议/实现**：初版 `HtmlFlamegraphReporter` 仅输出浅色扁平列表与基础表格；此外 `createDefaultRuntime` 中 `onPreExecute` / `onToolExecute` 未在 `exec.turnIndex` 缺失时推断轮次，导致真实 `@deepseek-ai/dsh-tools` 触发的所有工具调用均落在第 `0` 轮。
+- **人工检查发现的问题**：
+  1. 人工验收指出初版报告视觉粗糙、诊断与交互功能偏单一，需要向深色专业监控驾驶舱看齐；
+  2. 在真实 `dsh` 联调生成的分层火焰图实测中发现，真实宿主工具事件不携带 `turnIndex`，导致 `Turn 1–3` 的工具条全部错误归入 `Turn 0`；
+  3. 浏览器 `1440×960` 实机截图复核中发现 4 处细节缺陷：费用卡片中 `$0.001691` / `$0.002692` 因与微折线图并排而折行、原始浮点数毫秒出现 15 位小数尾数、窄时间条文字被硬裁切、末尾 `0 ms` 拦截标记贴边不可见。
+- **修正方案与验证结果**：
+  1. 新增 `src/reporters/htmlCockpitAssets.ts` 并重构 `src/reporters/HtmlFlamegraphReporter.ts`，实现暗/亮主题切换、熔断告警横幅（一键定位拦截）、5 张 KPI 卡片（含内联 SVG 费用微折线图与 180° 熔断弧形表盘）、按 Turn 分层火焰图 + 平铺瀑布切换、`1x/2x/4x` 缩放、悬停 Tooltip、结构化详情抽屉、每轮 SVG 趋势图、自动诊断洞察与可点击全链路日志表（保持零外部资源与严格 CSP）；
+  2. 在 `src/index.ts` 的 `createDefaultRuntime` 中加入 `withInferredTurn`，当原生宿主省略 `turnIndex` 时自动归属至当前活跃 LLM 轮次；
+  3. 修复全部 4 处实机排版细节并补充驾驶舱单元测试（`tests/reporters.test.ts`）。`npm run check`（72/72 通过）、`npm run build`、真实 `@deepseek-ai/dsh@0.3.0-rc.2` 导出及浏览器 0 报错截图复核全部通过。
