@@ -33,9 +33,20 @@ node --import tsx examples/run-demo.ts
 
 ![按 blocked 筛选，展开被拦截的 run_tests](doc/images/blocked.png)
 
+## 真实 `@deepseek-ai/dsh@0.3.0-rc.2` 实机联调截图
+
+已在 **Node.js `v24.24.0` + `@deepseek-ai/dsh@0.3.0-rc.2`** 环境中完成真实宿主安装与联调：
+- 执行 `dsh plugin --profile web add ./lab2-dsh-plugin` 安装并启动 `dsh web`，在真实 **DeepSeek HARNESS Plugins** 面板中可见 `dsh-profiler` 已安装并启用：
+
+![dsh web 真实 Plugins 界面已安装并启用 dsh-profiler](doc/images/dsh-web-installed.png)
+
+- 在真实 `@deepseek-ai/cordis` + `@deepseek-ai/dsh-tools` + `@deepseek-ai/dsh-tool-registry-native` + `@deepseek-ai/dsh-llm` 容器中实测：3 个原生工具自动注册、真实 `llm/stream` 缓存分离口径精确计费、第 3 次重复 `web_search_api` 调用在派发前被 `loop-guard` 拦截，由原生 `profiler_export` 导出的离线 HTML 报告在浏览器中渲染如下：
+
+![真实 dsh 运行时通过原生 profiler_export 导出的 HTML 时间线与死循环阻断详情](doc/images/dsh-live-report.png)
+
 ## 安装到 DeepSeek Harness
 
-**验证范围**　下文给出本地开发和发布后使用的安装流程。上面的自动演示验证了团队的 Cordis 接口。真实 DSH 的事件参数、工具注册与卸载还需要在目标版本验证。安装默认 bundle 时，`apply(ctx, config)` 接入采集器和守卫。要启用三项诊断工具，还需由宿主按[接入说明](doc/member4/handoff.md)提供受信任的导出目录和重置授权函数。
+**验证范围**　已在 `@deepseek-ai/dsh@0.3.0-rc.2`（Node.js `v24.24.0`）上验证 `dsh plugin add` 安装、`cordis.patch.yml` 挂载、`dsh web` 启动、`llm/stream` 计费、`tools/pre-execute` 拦截及原生 `profiler_summary` / `profiler_export` 工具自动注册。若需在真实宿主中启用导出写盘，在 `cordis.patch.yml` 的 `config` 中配置 `reportDir`；重置授权策略可按[接入说明](doc/member4/handoff.md)自定义注入。
 
 1. 在仓库根目录执行 `npm ci` 和 `npm run build`，确认 `dist/index.js` 已生成。需要已安装的 `dsh` CLI。
 2. 在独立测试 profile 中安装本地目录并检查最终配置。以下命令从本仓库根目录执行，安装时切到父目录。若目录已更名，请同步调整路径。
@@ -83,7 +94,7 @@ dsh --profile lab2-demo
 
 ## 发布前检查
 
-- [ ] 在目标 DSH 版本完成安装、启动、事件字段、工具导出和卸载验证，记录宿主版本。确认默认入口与可选诊断工具的接线方式。
+- [x] 已在 `@deepseek-ai/dsh@0.3.0-rc.2`（Node.js `v24.24.0`）完成安装、启动、`llm/stream` 与 `dsh-tools` 事件字段、原生工具导出和卸载验证（见上方实测截图与 `doc/ai-log.md`）。
 - [ ] 运行 `npm run check`、`npm run build`、演示和 `npm pack --dry-run`。核对包内有 `dist/index.js`、声明文件与补丁。示例和截图在源码仓库内查看。
 - [ ] 与维护者确认开源许可证、仓库可见性、包名和发布权限。建议设置 GitHub Topics 为 `dsh-plugin`、`deepseek-harness`、`cordis`、`observability`、`profiler`。
 - [ ] 按 [awesome-dsh-plugin 贡献指南](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/contributing.md) 在列表仓库只新增 `data/plugins/Wuyh11__lab2-dsh-plugin.yml`。核对仓库年龄、条目是否重复和 CI 结果，不手改生成的 README。
