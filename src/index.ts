@@ -58,15 +58,27 @@ export function createDefaultRuntime(config: ProfilerConfig): DefaultProfilerRun
     preExecute.resetSession(id);
   };
 
+  const withInferredTurn = (exec: ToolExecutionEvent): ToolExecutionEvent => {
+    if (exec.turnIndex !== undefined) {
+      return exec;
+    }
+    const id = exec.sessionId?.trim() || 'unknown';
+    const llmTurns = streamTurnCounts.get(id);
+    if (llmTurns !== undefined && llmTurns > 0) {
+      return { ...exec, turnIndex: llmTurns - 1 };
+    }
+    return exec;
+  };
+
   return {
     store,
     pricing,
     toolCollector,
     llmCollector,
     preExecute,
-    onPreExecute: preExecute.onPreExecute,
+    onPreExecute: (exec, next) => preExecute.onPreExecute(withInferredTurn(exec), next),
     onToolExecute: (exec, next) =>
-      DIAGNOSTIC_TOOL_NAMES.has(exec.tool) ? next() : toolCollector.onExecute(exec, next),
+      DIAGNOSTIC_TOOL_NAMES.has(exec.tool) ? next() : toolCollector.onExecute(withInferredTurn(exec), next),
     onLlmResponse: (event) => llmCollector.onResponse(event),
     onLlmStream: (options, next) =>
       wrapLlmStream(options, next, (event) => llmCollector.onResponse(event), Date.now, streamTurnCounts),
