@@ -59,6 +59,7 @@ export interface ProfilerConfig {
   readonly contextWarningRatio: number;
   readonly contextWindowTokens: number;
   readonly maxSpansPerSession: number;
+  readonly reportDir?: string;
   readonly pricing: Readonly<Record<string, ModelPricing>>;
 }
 
@@ -69,6 +70,7 @@ export interface PartialProfilerConfig {
   readonly contextWarningRatio?: number;
   readonly contextWindowTokens?: number;
   readonly maxSpansPerSession?: number;
+  readonly reportDir?: string;
   readonly pricing?: Readonly<Record<string, ModelPricing>>;
 }
 
@@ -188,6 +190,10 @@ export interface ProfilerRuntimeModules {
     next: () => Promise<unknown>,
   ) => Promise<unknown>;
   readonly onLlmResponse?: (event: LlmResponseEvent) => void | Promise<void>;
+  readonly onLlmStream?: (
+    options: unknown,
+    next: () => AsyncIterable<unknown>,
+  ) => AsyncIterable<unknown>;
   readonly tools?: readonly ProfilerToolDefinition[];
   readonly getSessionSnapshot?: (sessionId: string) => SessionSnapshot;
   readonly resetSession?: (sessionId: string) => void;

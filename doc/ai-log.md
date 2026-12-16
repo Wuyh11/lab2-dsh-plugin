@@ -23,4 +23,11 @@
 
 ## 人工复核汇总
 
-当前版本尚无可核实的人工纠错条目。请各成员按页首模板提供本人实际发现的问题、修正和验证证据，并附对应提交或测试。若没有此类记录，请直接说明。不得根据提交信息反推人工发现过程。
+### [2026-12-16] 真实 `@deepseek-ai/dsh@0.3.0-rc.2` 宿主联调发现并修正 4 处协议偏差（记录人：成员 1 / Wuyh11）
+- **AI 原先的建议/实现**：前期基于模拟接口设计插件入口时，AI 在 `src/index.ts` 中写出了 `export const inject = { optional: ['tools', 'logger'] }`，监听了自定义的 `llm/response` 事件，假设 `tools/pre-execute` / `tools/execute` 传入 `{ tool, args, sessionId }` 且工具失败会抛异常，并假设 LLM `inputTokens` 已包含缓存命中数。
+- **人工检查发现的问题**：在本机安装 Node 24 与真实 `@deepseek-ai/dsh@0.3.0-rc.2` 实机联调并核对 `dsh-tools` / `dsh-llm` / `cordis` 类型定义后发现：
+  1. Cordis v4 将 `inject: { optional: [...] }` 解析为“必选服务 `optional`”，导致 `apply()` 在真实宿主中根本不会被调用；
+  2. 真实 `dsh-tools` 的 `ToolExecution` 字段为 `name` / `arguments` / `agent.session.id`，且失败返回规范化 `{ isError: true, error }` 而非抛异常；
+  3. 真实 `dsh-llm` 暴露的是 `'llm/stream'` 瀑布流，且 `TokenUsage.inputTokens` 与 `cacheReadTokens` 为分离口径；
+  4. `cordis.patch.yml` 初始模板未使用真实 `- insert:` 列表语法。
+- **修正方案与验证结果**：移除错误的顶层 `inject` 导出并改用 `ctx.inject(['tools'], ...)` 延迟注册原生工具；新增 `src/dsh-adapter.ts` 完成真实事件/失败结果/`llm/stream` 分离缓存口径转换，并在 `src/config.ts` 补齐 `dsh` 默认模型 `deepseek-flash` 单价。修正后 `npm run check`（71/71 通过）、`npm run build`、`dsh plugin --profile headless add` 以及基于真实 `@deepseek-ai/cordis` + `dsh-tools` + `dsh-llm` 的端到端联调脚本全部通过。

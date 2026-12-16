@@ -10,6 +10,11 @@ export const DEFAULT_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = Obj
     outputPerMillion: 1.1,
     cacheHitPerMillion: 0.07,
   }),
+  'deepseek-flash': Object.freeze({
+    inputPerMillion: 0.14,
+    outputPerMillion: 0.28,
+    cacheHitPerMillion: 0.014,
+  }),
   'deepseek-reasoner': Object.freeze({
     inputPerMillion: 0.55,
     outputPerMillion: 2.19,
@@ -124,6 +129,11 @@ export function resolveConfig(partial?: PartialProfilerConfig): ProfilerConfig {
     throw new RangeError('maxSpansPerSession must be a positive integer');
   }
 
+  const reportDir = partial?.reportDir;
+  if (reportDir !== undefined && (typeof reportDir !== 'string' || reportDir.trim().length === 0)) {
+    throw new RangeError('reportDir must be a non-empty string when provided');
+  }
+
   const mergedPricing: Record<string, ModelPricing> = { ...DEFAULT_MODEL_PRICING };
   if (partial?.pricing) {
     for (const [model, modelPricing] of Object.entries(partial.pricing)) {
@@ -145,6 +155,7 @@ export function resolveConfig(partial?: PartialProfilerConfig): ProfilerConfig {
     contextWarningRatio,
     contextWindowTokens,
     maxSpansPerSession,
+    ...(reportDir !== undefined ? { reportDir: reportDir.trim() } : {}),
     pricing: Object.freeze(mergedPricing),
   });
 }

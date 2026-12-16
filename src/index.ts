@@ -1,9 +1,21 @@
 import { LlmCollector } from './collectors/LlmCollector.js';
 import { ToolCollector } from './collectors/ToolCollector.js';
 import { resolveConfig } from './config.js';
+import {
+  isNativeDshHost,
+  normalizeToolExecution,
+  wrapLlmStream,
+} from './dsh-adapter.js';
 import { PreExecuteMiddleware } from './engine/PreExecuteMiddleware.js';
 import { PricingCalculator } from './engine/PricingCalculator.js';
+import { sanitizeReportText } from './reporters/MarkdownReporter.js';
 import { TraceStore } from './store/TraceStore.js';
+import {
+  LocalReportFileWriter,
+  ProfilerTools,
+  type DshProfilerHost,
+  type DshProfilerToolDefinition,
+} from './tools/ProfilerTools.js';
 import type {
   CordisLikeContext,
   Disposable,
@@ -17,9 +29,12 @@ import type {
 } from './types.js';
 
 export const name = 'dsh-profiler';
-export const inject = {
-  optional: ['tools', 'logger'],
-} as const;
+
+const DIAGNOSTIC_TOOL_NAMES = new Set([
+  'profiler_summary',
+  'profiler_export',
+  'profiler_reset',
+]);
 
 export interface DefaultProfilerRuntime extends ProfilerRuntimeModules {
   readonly store: TraceStore;
@@ -35,6 +50,13 @@ export function createDefaultRuntime(config: ProfilerConfig): DefaultProfilerRun
   const toolCollector = new ToolCollector(store);
   const llmCollector = new LlmCollector(store, pricing.calculateCost);
   const preExecute = new PreExecuteMiddleware(store, config);
+  const streamTurnCounts = new Map<string, number>();
+
+  const resetSession = (sessionId: string): void => {
+    const id = sessionId.trim() || 'unknown';
+    streamTurnCounts.delete(id);
+    preExecute.resetSession(id);
+  };
 
   return {
     store,
@@ -43,17 +65,109 @@ export function createDefaultRuntime(config: ProfilerConfig): DefaultProfilerRun
     llmCollector,
     preExecute,
     onPreExecute: preExecute.onPreExecute,
-    onToolExecute: (exec, next) => toolCollector.onExecute(exec, next),
+    onToolExecute: (exec, next) =>
+      DIAGNOSTIC_TOOL_NAMES.has(exec.tool) ? next() : toolCollector.onExecute(exec, next),
     onLlmResponse: (event) => llmCollector.onResponse(event),
+    onLlmStream: (options, next) =>
+      wrapLlmStream(options, next, (event) => llmCollector.onResponse(event), Date.now, streamTurnCounts),
     getSessionSnapshot: (sessionId) => store.getSessionSnapshot(sessionId),
-    resetSession: preExecute.resetSession,
-    onDispose: preExecute.onDispose,
+    resetSession,
+    onDispose: () => {
+      streamTurnCounts.clear();
+      preExecute.onDispose();
+    },
   };
 }
 
 function logWarning(ctx: CordisLikeContext, message: string, error: unknown): void {
   const detail = error instanceof Error ? error.message : String(error);
   ctx.logger?.warn(`[${name}] ${message}: ${detail}`);
+}
+
+function attachNativeToolsOnContext(
+  targetCtx: CordisLikeContext,
+  config: ProfilerConfig,
+  runtime: DefaultProfilerRuntime,
+): Disposable | undefined {
+  const rawTools: unknown = Reflect.get(targetCtx, 'tools');
+  if (typeof rawTools !== 'object' || rawTools === null) {
+    return undefined;
+  }
+  const registerFn: unknown = Reflect.get(rawTools, 'register');
+  if (typeof registerFn !== 'function') {
+    return undefined;
+  }
+
+  const writer = config.reportDir ? new LocalReportFileWriter(config.reportDir) : undefined;
+  const profilerTools = new ProfilerTools(
+    { getSessionSnapshot: (sessionId) => runtime.store.getSessionSnapshot(sessionId) },
+    sanitizeReportText,
+    () => new Date(),
+    writer,
+  );
+
+  const nativeHost: DshProfilerHost = {
+    tools: {
+      register: (tool: DshProfilerToolDefinition) =>
+        (registerFn as (t: DshProfilerToolDefinition) => Disposable).call(rawTools, tool),
+    },
+    effect: (callback) => targetCtx.effect(callback),
+  };
+
+  let pendingCleanup: (() => Promise<unknown>) | undefined;
+  let disposedEarly = false;
+
+  void profilerTools
+    .register(nativeHost)
+    .then((result) => {
+      if (!result.ok) {
+        logWarning(targetCtx, `native tool registration failed (${result.code})`, new Error(result.code));
+        return;
+      }
+      if (disposedEarly) {
+        void result.dispose();
+        return;
+      }
+      pendingCleanup = result.dispose;
+    })
+    .catch((error: unknown) => {
+      logWarning(targetCtx, 'native tool registration rejected', error);
+    });
+
+  return () => {
+    disposedEarly = true;
+    if (pendingCleanup) {
+      const cleanup = pendingCleanup;
+      pendingCleanup = undefined;
+      void cleanup();
+    }
+  };
+}
+
+function registerNativeDshTools(
+  ctx: CordisLikeContext,
+  config: ProfilerConfig,
+  runtime: DefaultProfilerRuntime,
+): Disposable | undefined {
+  const injectFn: unknown = Reflect.get(ctx, 'inject');
+  if (typeof injectFn === 'function') {
+    const fork = (
+      injectFn as (deps: readonly string[], callback: (subCtx: CordisLikeContext) => void) => { dispose?: Disposable } | void
+    ).call(ctx, ['tools'], (toolsCtx: CordisLikeContext) => {
+      const cleanup = attachNativeToolsOnContext(toolsCtx, config, runtime);
+      if (cleanup) {
+        toolsCtx.effect(() => cleanup);
+      }
+    });
+    if (fork && typeof fork.dispose === 'function') {
+      const disposeFork = fork.dispose.bind(fork);
+      return () => {
+        disposeFork();
+      };
+    }
+    return undefined;
+  }
+  return attachNativeToolsOnContext(ctx, config, runtime);
 }
 
 export function apply(
@@ -71,7 +185,9 @@ export function apply(
     };
   }
 
-  const runtime: ProfilerRuntimeModules = modules ?? createDefaultRuntime(config);
+  const nativeHost = isNativeDshHost(ctx);
+  const defaultRuntime = modules === undefined ? createDefaultRuntime(config) : undefined;
+  const runtime: ProfilerRuntimeModules = modules ?? defaultRuntime!;
   let active = true;
 
   const disposeEffect = ctx.effect(() => {
@@ -83,10 +199,11 @@ export function apply(
         ctx.on(
           'tools/pre-execute',
           async (
-            exec: ToolExecutionEvent,
+            rawExec: ToolExecutionEvent,
             next: () => Promise<PreToolDecision>,
           ): Promise<PreToolDecision> => {
             try {
+              const exec = normalizeToolExecution(rawExec);
               return await handler(exec, next);
             } catch (error) {
               logWarning(ctx, 'tools/pre-execute guard failed; failing open to protect session', error);
@@ -103,7 +220,7 @@ export function apply(
         ctx.on(
           'tools/execute',
           async (
-            exec: ToolExecutionEvent,
+            rawExec: ToolExecutionEvent,
             next: () => Promise<unknown>,
           ): Promise<unknown> => {
             let nextInvoked = false;
@@ -122,6 +239,7 @@ export function apply(
               }
             };
             try {
+              const exec = normalizeToolExecution(rawExec);
               return await handler(exec, trackedNext);
             } catch (error) {
               if (nextFailed) {
@@ -159,6 +277,25 @@ export function apply(
       );
     }
 
+    const llmStreamHandler =
+      modules?.onLlmStream ?? (nativeHost ? runtime.onLlmStream : undefined);
+    if (llmStreamHandler) {
+      disposables.push(
+        ctx.on('llm/stream', (options: unknown, next: unknown) => {
+          if (typeof next !== 'function') {
+            return undefined;
+          }
+          const invokeNext = next as () => AsyncIterable<unknown>;
+          try {
+            return llmStreamHandler(options, invokeNext);
+          } catch (error) {
+            logWarning(ctx, 'llm/stream collector failed; falling back to raw stream', error);
+            return invokeNext();
+          }
+        }),
+      );
+    }
+
     if (runtime.tools && ctx.tools) {
       for (const tool of runtime.tools) {
         try {
@@ -166,6 +303,11 @@ export function apply(
         } catch (error) {
           logWarning(ctx, `failed to register tool '${tool.name}'`, error);
         }
+      }
+    } else if (nativeHost && defaultRuntime) {
+      const disposeNativeTools = registerNativeDshTools(ctx, config, defaultRuntime);
+      if (disposeNativeTools) {
+        disposables.push(disposeNativeTools);
       }
     }
 
@@ -206,6 +348,13 @@ export function apply(
 export { LlmCollector, type LlmCostCalculator } from './collectors/LlmCollector.js';
 export { ToolCollector, type ToolCollectorClock } from './collectors/ToolCollector.js';
 export { DEFAULT_MODEL_PRICING, DEFAULT_PROFILER_CONFIG, resolveConfig } from './config.js';
+export {
+  convertDshLlmUsage,
+  extractToolResultError,
+  isNativeDshHost,
+  normalizeToolExecution,
+  wrapLlmStream,
+} from './dsh-adapter.js';
 export { BudgetGuard } from './engine/BudgetGuard.js';
 export { ContextMonitor } from './engine/ContextMonitor.js';
 export { LoopDetector } from './engine/LoopDetector.js';
