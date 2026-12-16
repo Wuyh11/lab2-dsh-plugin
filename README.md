@@ -23,15 +23,15 @@ node --import tsx examples/run-demo.ts
 | 3、4 | `run_tests`，参数改为 `npm test -- demo.spec.ts` | 两次定向重试均失败 |
 | 5 | 同参数的第 3 次定向重试 | `loop-guard` 返回 `deny`，记录一条 0 ms 的 `blocked`，回调未执行 |
 
-**怎样读报告。** 五轮共 5 次模型响应、4 次已执行工具调用和 1 次拦截。工具成功率为 1/4。6,852 个 Token 中，输入为 6,550，输出为 302，2,048 个命中缓存的 Token 已计入输入。按仓库示例单价估算约 0.001691 美元，实际没有产生推理账单。时间线按开始时间排序，横条长度表示耗时，不推断调用嵌套。
+**怎样读报告。** 离线 HTML 报告已升级为**深色可观测性驾驶舱**（支持一键切换浅色主题、离线复制 Markdown/JSON 及导出 JSON，零外部资源与严格 CSP）：五轮共 5 次模型响应、4 次已执行工具调用和 1 次拦截，工具成功率 1/4；6,852 个 Token 中输入 6,550（含缓存命中 2,048，命中率 31.3%）、输出 302，按示例单价估算约 `$0.001691`。顶部展示 5 张 KPI 卡片（含费用趋势微折线图与 180° 熔断状态弧形表盘）及熔断告警横幅；主区域提供「按 Turn 分层火焰图 / 平铺瀑布」切换、`1x / 2x / 4x` 时间轴缩放、悬停 Tooltip、自动诊断摘要、每轮耗时/Token SVG 趋势图与全链路明细表。火焰图按真实 `turnIndex` 与开始时间对齐，不臆测未采集的父子嵌套关系。
 
-![五轮会话的费用、耗时与调用时间线](doc/images/timeline.png)
+![五轮会话的深色驾驶舱总览、KPI 指标与分层火焰图](doc/images/timeline.png)
 
 报告器按原始索引显示轮次（0–4），上表和终端从 1 开始计数。因此时间线的“第 4 轮”对应表中的第 5 轮。
 
-在“调用状态”中选“拦截 blocked”，点击唯一一行。工具未执行，仍能看到阻断原因。清除筛选可回到完整列表。
+点击顶部告警横幅中的「定位 1 条被拦截调用」（或在“调用状态”中选“拦截 blocked”），火焰图自动聚焦至被拦截的 `run_tests` 琥珀斜纹标记，并展开结构化调用详情抽屉（展示耗时、相对起点、熔断阻断原因与脱敏 JSON 载荷）。清除筛选即可回到完整列表。
 
-![按 blocked 筛选，展开被拦截的 run_tests](doc/images/blocked.png)
+![按 blocked 筛选，展开被拦截的 run_tests 调用详情](doc/images/blocked.png)
 
 ## 真实 `@deepseek-ai/dsh@0.3.0-rc.2` 实机联调截图
 
@@ -40,9 +40,9 @@ node --import tsx examples/run-demo.ts
 
 ![dsh web 真实 Plugins 界面已安装并启用 dsh-profiler](doc/images/dsh-web-installed.png)
 
-- 在真实 `@deepseek-ai/cordis` + `@deepseek-ai/dsh-tools` + `@deepseek-ai/dsh-tool-registry-native` + `@deepseek-ai/dsh-llm` 容器中实测：3 个原生工具自动注册、真实 `llm/stream` 缓存分离口径精确计费、第 3 次重复 `web_search_api` 调用在派发前被 `loop-guard` 拦截，由原生 `profiler_export` 导出的离线 HTML 报告在浏览器中渲染如下：
+- 在真实 `@deepseek-ai/cordis` + `@deepseek-ai/dsh-tools` + `@deepseek-ai/dsh-tool-registry-native` + `@deepseek-ai/dsh-llm` 容器中实测：3 个原生工具自动注册、真实 `llm/stream` 缓存分离口径精确计费、原生工具自动归属至当前活跃 LLM 轮次（`Turn 0–3`）、第 3 次重复 `web_search_api` 调用在派发前被 `loop-guard` 拦截，由原生 `profiler_export` 导出的深色驾驶舱 HTML 报告在浏览器中渲染如下：
 
-![真实 dsh 运行时通过原生 profiler_export 导出的 HTML 时间线与死循环阻断详情](doc/images/dsh-live-report.png)
+![真实 dsh 运行时通过原生 profiler_export 导出的深色驾驶舱火焰图与死循环阻断详情](doc/images/dsh-live-report.png)
 
 ## 安装到 DeepSeek Harness
 
@@ -94,8 +94,8 @@ dsh --profile lab2-demo
 
 ## 发布前检查
 
-- [x] 已在 `@deepseek-ai/dsh@0.3.0-rc.2`（Node.js `v24.24.0`）完成安装、启动、`llm/stream` 与 `dsh-tools` 事件字段、原生工具导出和卸载验证（见上方实测截图与 `doc/ai-log.md`）。
-- [ ] 运行 `npm run check`、`npm run build`、演示和 `npm pack --dry-run`。核对包内有 `dist/index.js`、声明文件与补丁。示例和截图在源码仓库内查看。
+- [x] 已在 `@deepseek-ai/dsh@0.3.0-rc.2`（Node.js `v24.24.0`）完成安装、启动、`llm/stream` 与 `dsh-tools` 事件字段、原生轮次归属、原生工具导出和卸载验证（见上方实测截图与 `doc/ai-log.md`）。
+- [x] 已运行 `npm run check`（72/72 通过）、`npm run build`、演示脚本与 `npm pack --dry-run`，核对包内包含 `dist/index.js`、声明文件与 `cordis.patch.yml`。示例和截图在源码仓库内查看。
 - [ ] 与维护者确认开源许可证、仓库可见性、包名和发布权限。建议设置 GitHub Topics 为 `dsh-plugin`、`deepseek-harness`、`cordis`、`observability`、`profiler`。
 - [ ] 按 [awesome-dsh-plugin 贡献指南](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/contributing.md) 在列表仓库只新增 `data/plugins/Wuyh11__lab2-dsh-plugin.yml`。核对仓库年龄、条目是否重复和 CI 结果，不手改生成的 README。
 
