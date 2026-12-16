@@ -2,6 +2,107 @@
 
 仓库地址：https://github.com/Wuyh11/lab2-dsh-plugin
 
+## 五轮会话演示
+
+一次全量测试失败后，Agent 连续三次请求执行同一条定向测试。第三次请求在进入工具前被拒绝。打开[离线时间线](examples/sample-report.html)查看每次调用的耗时，或直接阅读 [Markdown 诊断报告](examples/sample-report.md)。GitHub 将 HTML 显示为源码，下载后在浏览器打开即可交互。
+
+使用 Node.js ≥ 20.6 和 npm，在仓库根目录运行。
+
+```sh
+npm ci
+npm run check
+node --import tsx examples/run-demo.ts
+```
+
+[演示脚本](examples/run-demo.ts) 使用 [MockCordisContext](tests/helpers/MockCordisContext.ts)，读取本地 `package.json`，模拟模型响应、测试报错和耗时。采集器、计价、拦截和报告导出均调用本仓库实现。无需联网调用模型或配置密钥。重复运行会更新 `examples/sample-report.md` 和 `examples/sample-report.html`，导出时间及记录 ID 会改变。
+
+| 轮次 | 工具请求 | 守卫与记录 |
+|---|---|---|
+| 1 | `read_file` | 成功，确认文件属于 dsh-profiler，检查敏感字段未进入报告 |
+| 2 | `run_tests`，参数为 `npm test` | 模拟全量测试失败 |
+| 3、4 | `run_tests`，参数改为 `npm test -- demo.spec.ts` | 两次定向重试均失败 |
+| 5 | 同参数的第 3 次定向重试 | `loop-guard` 返回 `deny`，记录一条 0 ms 的 `blocked`，回调未执行 |
+
+**怎样读报告。** 五轮共 5 次模型响应、4 次已执行工具调用和 1 次拦截。工具成功率为 1/4。6,852 个 Token 中，输入为 6,550，输出为 302，2,048 个命中缓存的 Token 已计入输入。按仓库示例单价估算约 0.001691 美元，实际没有产生推理账单。时间线按开始时间排序，横条长度表示耗时，不推断调用嵌套。
+
+![五轮会话的费用、耗时与调用时间线](doc/images/timeline.png)
+
+报告器按原始索引显示轮次（0–4），上表和终端从 1 开始计数。因此时间线的“第 4 轮”对应表中的第 5 轮。
+
+在“调用状态”中选“拦截 blocked”，点击唯一一行。工具未执行，仍能看到阻断原因。清除筛选可回到完整列表。
+
+![按 blocked 筛选，展开被拦截的 run_tests](doc/images/blocked.png)
+
+## 安装到 DeepSeek Harness
+
+**验证范围**　下文给出本地开发和发布后使用的安装流程。上面的自动演示验证了团队的 Cordis 接口。真实 DSH 的事件参数、工具注册与卸载还需要在目标版本验证。安装默认 bundle 时，`apply(ctx, config)` 接入采集器和守卫。要启用三项诊断工具，还需由宿主按[接入说明](doc/member4/handoff.md)提供受信任的导出目录和重置授权函数。
+
+1. 在仓库根目录执行 `npm ci` 和 `npm run build`，确认 `dist/index.js` 已生成。需要已安装的 `dsh` CLI。
+2. 在独立测试 profile 中安装本地目录并检查最终配置。以下命令从本仓库根目录执行，安装时切到父目录。若目录已更名，请同步调整路径。
+
+```sh
+(cd .. && dsh plugin --profile lab2-demo add ./lab2-dsh-plugin)
+dsh --profile lab2-demo --dump-config
+dsh --profile lab2-demo
+```
+
+3. 在配置输出中检查 `dsh-profiler` 图层、插件 ID 和下表参数。用非敏感测试会话验证读文件、预算与重复调用。宿主注册工具后，用 `profiler_summary` 查看摘要，用 `profiler_export` 传入 `{"format":"html","path":"trace.html"}` 导出新文件。`profiler_reset` 需要宿主授权，Demo 默认拒绝重置。
+4. 退出测试会话后，使用 `dsh plugin --profile lab2-demo remove dsh-profiler` 移除。若已向 npm 发布并核实包名，可使用 `dsh plugin add dsh-profiler` 安装发布版。安装与 profile 规则见 [DSH 官方打包说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md)。
+
+开发时也可跳过 bundle 安装。构建后在仓库根目录另存以下内容为 `local.patch.yml`，运行 `dsh --profile lab2-local --patch ./local.patch.yml --dump-config` 核对，去掉 `--dump-config` 启动。不要在已安装相同插件的 profile 中重复挂载。
+
+```yaml
+- insert:
+    - id: dsh-profiler
+      name: ./dist/index.js
+      config:
+        enabled: true
+        loopGuard: { maxConsecutiveRepeats: 3, action: deny }
+```
+
+### 配置参考
+
+[cordis.patch.yml](cordis.patch.yml) 的 `insert` 追加插件，`id` 是配置项标识，`name` 指向包，业务参数位于 `config`。以下默认值按 [resolveConfig](src/config.ts) 和 [PricingCalculator](src/engine/PricingCalculator.ts) 核对。
+
+| 字段 | 默认值 | 生效条件 |
+|---|---|---|
+| `enabled` | `true` | `false` 时不注册监听器或工具 |
+| `budget.warnUsd` | 0.5 | 非负且不超过硬上限。每个会话达到软阈值后提示一次 |
+| `budget.maxUsd` | 2.0 | 正数。累计已知费用达到上限时拦截下一次普通工具请求 |
+| `budget.maxTokens` | 未设置 | 可选正整数。累计输入和输出之和达到上限即拦截 |
+| `loopGuard.maxConsecutiveRepeats` | 3 | 正整数。相同工具及参数计入本次请求，重复错误只统计已完成的失败 |
+| `loopGuard.action` | `deny` | 可改为 `warn`，只告警并继续 |
+| `contextWarningRatio` | 0.8 | 取值大于 0 且不超过 1，最近一次输入 Token 占比达到阈值时提示 |
+| `contextWindowTokens` | 128000 | 正整数，按使用的模型调整 |
+| `maxSpansPerSession` | 2000 | 每会话的调用、告警列表分别保留最近 N 条。累计预算不会因旧记录淘汰而减少 |
+| `pricing.<model>.inputPerMillion` | 见配置源码 | 每百万未命中缓存的输入 Token 的美元单价 |
+| `pricing.<model>.outputPerMillion` | 见配置源码 | 每百万输出 Token 的美元单价 |
+| `pricing.<model>.cacheHitPerMillion` | 省略时用输入价 | 每百万命中缓存输入的美元单价。覆盖某个模型时需同时提供输入价和输出价 |
+
+价格是项目内的示例配置。未知模型没有可用单价时，报告单列未知费用，预算估算可能偏低。诊断工具在硬限制后仍可用。报告统计基于当前保留的记录，长会话可能与累计预算不同。分享前请复核路径、工具参数摘要及错误消息，勿提交凭据和 `.env`。
+
+## 发布前检查
+
+- [ ] 在目标 DSH 版本完成安装、启动、事件字段、工具导出和卸载验证，记录宿主版本。确认默认入口与可选诊断工具的接线方式。
+- [ ] 运行 `npm run check`、`npm run build`、演示和 `npm pack --dry-run`。核对包内有 `dist/index.js`、声明文件与补丁。示例和截图在源码仓库内查看。
+- [ ] 与维护者确认开源许可证、仓库可见性、包名和发布权限。建议设置 GitHub Topics 为 `dsh-plugin`、`deepseek-harness`、`cordis`、`observability`、`profiler`。
+- [ ] 按 [awesome-dsh-plugin 贡献指南](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/contributing.md) 在列表仓库只新增 `data/plugins/Wuyh11__lab2-dsh-plugin.yml`。核对仓库年龄、条目是否重复和 CI 结果，不手改生成的 README。
+
+```yaml
+url: https://github.com/Wuyh11/lab2-dsh-plugin
+name: Wuyh11/lab2-dsh-plugin
+category: usage
+description:
+  en: Tracks token usage, estimated costs and tool latency per session and blocks repeated tool calls at a configurable threshold.
+  zh: 按会话跟踪 Token 用量、预估费用和工具耗时，并按设定阈值拦截重复调用。
+```
+
+---
+
+## 开发协作与任务记录
+
+以下为分工时的接口草案和计划。运行配置以文首说明和 [src/config.ts](src/config.ts) 为准。
+
 > **团队协作说明**：本仓库面向 6 人使用 AI Agent 并行开发 `dsh-profiler`。请每位同学开工前先让 Agent 阅读 [AGENTS.md](./AGENTS.md) 与下方属于自己的**任务卡**，严格遵守统一的数据模型契约、目录边界与脱敏安全红线。
 
 ---
@@ -73,7 +174,7 @@ export interface ProfilerConfig {
   readonly budget: { readonly warnUsd: number; readonly maxUsd: number; readonly maxTokens?: number };
   readonly loopGuard: { readonly maxConsecutiveRepeats: number; readonly action: 'warn' | 'deny' };
   readonly contextWarningRatio: number; // 默认 0.8
-  readonly contextWindowTokens: number; // 默认 65536 或按模型映射
+  readonly contextWindowTokens: number; // 运行时默认 128000，按模型调整
   readonly pricing?: Record<string, { inputPerMillion: number; outputPerMillion: number; cacheHitPerMillion?: number }>;
 }
 ```
