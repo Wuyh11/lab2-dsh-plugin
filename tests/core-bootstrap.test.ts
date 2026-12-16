@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_MODEL_PRICING,
   DEFAULT_PROFILER_CONFIG,
+  HtmlFlamegraphReporter,
+  JsonReporter,
+  LocalReportFileWriter,
+  MarkdownReporter,
+  ProfilerTools,
   REDACTED_PLACEHOLDER,
   apply,
   createArgsPreview,
@@ -14,6 +20,7 @@ import {
   name,
   redactSensitive,
   resolveConfig,
+  withProfilerTools,
   type CordisLikeContext,
   type Disposable,
   type LlmResponseEvent,
@@ -337,4 +344,55 @@ test('createDefaultRuntime exposes store and components for host/tool compositio
   assert.ok(runtime.toolCollector);
   assert.ok(runtime.llmCollector);
   assert.ok(runtime.preExecute);
+});
+
+test('public entrypoint exports reporters and withProfilerTools for full end-to-end usage', async () => {
+  assert.equal(typeof MarkdownReporter, 'function');
+  assert.equal(typeof JsonReporter, 'function');
+  assert.equal(typeof HtmlFlamegraphReporter, 'function');
+  assert.equal(typeof ProfilerTools, 'function');
+
+  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-profiler-entry-'));
+  const ctx = new MockCordisContext();
+  const config = resolveConfig();
+  const runtime = withProfilerTools(
+    createDefaultRuntime(config),
+    new LocalReportFileWriter(tempDir),
+    () => true,
+  );
+  const handle = apply(ctx, config, runtime);
+
+  try {
+    assert.equal(ctx.registeredTools.has('profiler_summary'), true);
+    assert.equal(ctx.registeredTools.has('profiler_export'), true);
+    assert.equal(ctx.registeredTools.has('profiler_reset'), true);
+
+    await ctx.llmResponse({
+      sessionId: 'entry-e2e',
+      turnIndex: 0,
+      model: 'deepseek-chat',
+      durationMs: 150,
+      usage: { inputTokens: 1_000, outputTokens: 200 },
+    });
+
+    const summary = await ctx.invokeTool('profiler_summary', {}, 'entry-e2e');
+    assert.match(summary, /entry-e2e/);
+
+    const exportReceipt = await ctx.invokeTool(
+      'profiler_export',
+      { format: 'html', path: 'report.html' },
+      'entry-e2e',
+    );
+    assert.match(exportReceipt, /report\.html/);
+    const html = await readFile(join(tempDir, 'report.html'), 'utf8');
+    assert.match(html, /entry-e2e/);
+
+    const resetOutput = await ctx.invokeTool('profiler_reset', {}, 'entry-e2e');
+    assert.match(resetOutput, /reset|重置|清空|ok/i);
+    assert.equal(handle.getSessionSnapshot?.('entry-e2e').spans.length, 0);
+  } finally {
+    handle.dispose();
+    ctx.dispose();
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
