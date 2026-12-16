@@ -1,7 +1,17 @@
 import { MarkdownReporter } from './MarkdownReporter.js';
 import type { ReporterRenderOptions, ReporterSnapshot, ReportTextSanitizer } from './MarkdownReporter.js';
+import {
+  buildBreakerGaugeSvg,
+  buildDiagnostics,
+  buildSparklineSvg,
+  COCKPIT_CSS,
+  COCKPIT_SCRIPT,
+  escapeHtml,
+  formatDuration,
+  formatMsNum,
+} from './htmlCockpitAssets.js';
 
-/** Offline waterfall report. No inferred parent/child relationships or runtime host dependency. */
+/** Offline dark-cockpit flamegraph & diagnostics report. Zero external assets or runtime host dependency. */
 export class HtmlFlamegraphReporter {
   private readonly preparer: MarkdownReporter;
 
@@ -12,106 +22,293 @@ export class HtmlFlamegraphReporter {
   render(snapshot: ReporterSnapshot, options: ReporterRenderOptions): string {
     const report = this.preparer.prepare(snapshot, options);
     const s = report.summary;
-    const escape = (text: string): string => text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     const percent = (value: number | null): string => value === null ? 'N/A' : `${(value * 100).toFixed(1)}%`;
+    const pctNum = (num: number, den: number): number => den > 0 ? Math.max(0, Math.min(100, (num / den) * 100)) : 0;
+
     const cost = s.pricedSpanCount === 0 && s.unknownLlmCostCount > 0 ? '未知'
       : s.knownCostUsd > 0 && s.knownCostUsd < 0.000001 ? '< $0.000001' : `$${s.knownCostUsd.toFixed(6)}`;
+
     // A JSON script element still uses HTML raw-text parsing: neutralize closing tags and separators.
     const data = JSON.stringify(report).replace(/[<>&\u2028\u2029]/g,
       char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
-    const toolRows = s.topTools.map(tool => `<tr><th scope="row">${escape(tool.name)}</th><td>${tool.executedCount}</td><td>${tool.errorCount}</td><td>${tool.blockedCount}</td><td>${tool.totalDurationMs}</td><td>${tool.maxDurationMs}</td></tr>`).join('');
-    const alertRows = report.alerts.map(alert => `<li class="alert ${alert.level}"><strong>${alert.level === 'block' ? '阻断' : '警告'} · ${alert.rule}</strong><time>${new Date(alert.timestamp).toISOString()}</time><p>${escape(alert.message)}</p></li>`).join('');
+
+    // Per-turn cost series for the Cost KPI sparkline (deterministic sort by turnIndex).
+    const costByTurn = new Map<number, number>();
+    for (const span of report.spans) {
+      if (span.costUsd !== undefined) {
+        costByTurn.set(span.turnIndex, (costByTurn.get(span.turnIndex) ?? 0) + span.costUsd);
+      }
+    }
+    const costSeries = [...costByTurn.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => v);
+    const sparklineSvg = buildSparklineSvg(costSeries);
+
+    // Health & Circuit Breaker status
+    const errorToolCount = Math.max(0, s.executedToolCount - s.successfulToolCount);
+    const warnAlertCount = report.alerts.filter(a => a.level === 'warn').length;
+    const breakerLevel: 'tripped' | 'warn' | 'healthy' = (s.blockedToolCount > 0 || s.blockAlertCount > 0)
+      ? 'tripped'
+      : (warnAlertCount > 0 || errorToolCount > 0)
+        ? 'warn'
+        : 'healthy';
+    const breakerBadgeText = breakerLevel === 'tripped'
+      ? '已熔断 Tripped'
+      : breakerLevel === 'warn'
+        ? '风险预警 Warn'
+        : '运行正常 Healthy';
+    const gaugeRatio = breakerLevel === 'tripped'
+      ? 1
+      : breakerLevel === 'warn'
+        ? Math.min(0.85, Math.max(0.35, (warnAlertCount + errorToolCount) / Math.max(1, s.executedToolCount + warnAlertCount)))
+        : s.spanCount > 0 ? 0.14 : 0.06;
+    const gaugeLabel = breakerLevel === 'tripped'
+      ? 'TRIPPED'
+      : breakerLevel === 'warn'
+        ? 'WARN'
+        : 'OK';
+    const gaugeSvg = buildBreakerGaugeSvg(breakerLevel, gaugeRatio, gaugeLabel);
+
+    // Token breakdown percentages
+    const uncachedInput = Math.max(0, s.inputTokens - s.cacheHitTokens);
+    const uncachedPct = pctNum(uncachedInput, s.totalTokens);
+    const cachePct = pctNum(s.cacheHitTokens, s.totalTokens);
+    const outPct = pctNum(s.outputTokens, s.totalTokens);
+    const cacheHitRate = s.inputTokens > 0 ? `${((s.cacheHitTokens / s.inputTokens) * 100).toFixed(1)}%` : 'N/A';
+
+    // Tool breakdown percentages
+    const totalToolAttempts = s.executedToolCount + s.blockedToolCount;
+    const toolOkPct = pctNum(s.successfulToolCount, totalToolAttempts);
+    const toolErrPct = pctNum(errorToolCount, totalToolAttempts);
+    const toolBlkPct = pctNum(s.blockedToolCount, totalToolAttempts);
+
+    // Duration percentages
+    const llmPct = s.llmDurationRatio === null ? 0 : s.llmDurationRatio * 100;
+    const toolPct = s.toolDurationRatio === null ? 0 : s.toolDurationRatio * 100;
+
+    // Alert banner (highest severity first)
+    const primaryAlert = report.alerts.find(a => a.level === 'block') ?? report.alerts[0];
+    const bannerHtml = primaryAlert
+      ? `<div class="incident-banner${primaryAlert.level === 'block' ? '' : ' warn-only'}" role="status">`
+        + `<div class="incident-body">`
+        + `<div class="incident-title">${primaryAlert.level === 'block' ? '异常自动熔断已触发' : '运行期风险预警'} · <span class="mono">${escapeHtml(primaryAlert.rule)}</span>${report.alerts.length > 1 ? `<span class="badge neutral">共 ${report.alerts.length} 条告警</span>` : ''}</div>`
+        + `<p class="incident-msg">${escapeHtml(primaryAlert.message)}</p>`
+        + `</div>`
+        + (s.blockedToolCount > 0
+          ? `<button id="jump-blocked" class="btn danger" type="button">定位 ${s.blockedToolCount} 条被拦截调用</button>`
+          : '')
+        + `</div>`
+      : '';
+
+    // Diagnostics cards
+    const diagnosticsHtml = buildDiagnostics(report)
+      .map(d => `<li class="diag-item ${d.severity}"><div class="diag-title">${escapeHtml(d.title)}</div><p class="diag-detail">${escapeHtml(d.detail)}</p></li>`)
+      .join('');
+
+    // Top-5 tools rows with visual bar
+    const maxToolTotal = s.topTools.reduce((m, t) => Math.max(m, t.totalDurationMs), 0);
+    const toolRows = s.topTools.map(tool => {
+      const w = maxToolTotal > 0 ? Math.max(4, Math.round((tool.totalDurationMs / maxToolTotal) * 100)) : 0;
+      return `<tr>`
+        + `<th scope="row" class="cell-left mono">${escapeHtml(tool.name)}</th>`
+        + `<td>${tool.executedCount}</td>`
+        + `<td>${tool.errorCount}</td>`
+        + `<td>${tool.blockedCount}</td>`
+        + `<td><div class="mini-bar-wrap"><span class="mono">${formatMsNum(tool.totalDurationMs)}</span><span class="mini-bar" aria-hidden="true"><i style="width:${w}%"></i></span></div></td>`
+        + `<td class="mono">${formatMsNum(tool.maxDurationMs)}</td>`
+        + `</tr>`;
+    }).join('');
+
+    // Alert timeline rows
+    const alertRows = report.alerts.map(alert =>
+      `<li class="alert ${alert.level}">`
+      + `<div class="alert-head"><strong>${alert.level === 'block' ? '阻断 BLOCK' : '警告 WARN'} · <span class="mono">${escapeHtml(alert.rule)}</span></strong>`
+      + `<time class="mono">${new Date(alert.timestamp).toISOString()}</time></div>`
+      + `<p>${escapeHtml(alert.message)}</p>`
+      + `</li>`,
+    ).join('');
+
+    const turnCount = new Set(report.spans.map(sp => sp.turnIndex)).size;
+    const coverageText = report.coverage
+      ? `保留 ${report.coverage.retainedSpans} 条 · 丢弃 ${report.coverage.droppedSpans} 条`
+      : `快照共 ${s.spanCount} 条调用`;
+
     return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>执行时间线 · ${escape(report.sessionId)}</title>
-<style>
-:root{color-scheme:light;--ink:#16324a;--muted:#52677b;--paper:#f2f6fa;--line:#d4dfeb;--blue:#245bc2;--ok:#18765b;--error:#b83242;--blocked:#8a5809}
-*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 "Avenir Next","PingFang SC","Microsoft YaHei",sans-serif}main{max-width:1200px;margin:auto;padding:36px 28px 64px}h1{font-size:32px;letter-spacing:-1px;margin:0}h2{font-size:22px;margin:0 0 16px}h3{font-size:17px;margin:0 0 8px}p{margin:8px 0;overflow-wrap:anywhere}header{padding-bottom:24px;border-bottom:3px solid var(--blue)}.meta{color:var(--muted);font-size:14px}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:24px 0;gap:12px}.metric{background:white;padding:20px;border-top:3px solid var(--blue);border-radius:0 0 8px 8px}.metric dt{color:var(--muted);font-size:14px}.metric dd{margin:8px 0 0;font-size:28px;line-height:1.2;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.metric small{display:block;margin-top:12px;color:var(--muted)}section{background:white;padding:24px;margin-top:20px;border:1px solid var(--line);border-radius:8px;min-width:0}.durations{display:flex;flex-wrap:wrap;gap:12px 32px}.durations p{margin:0}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px}th,td{padding:10px 12px;text-align:right;border-bottom:1px solid var(--line)}th:first-child{text-align:left;max-width:250px;overflow-wrap:anywhere}thead th{white-space:nowrap;color:var(--muted)}.filters{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin:20px 0}.filters label{display:grid;gap:4px;font-size:14px}.search{flex:1;min-width:140px}input,select,button{font:inherit;color:inherit}input,select{width:100%;min-width:0;padding:8px 10px;background:white;border:1px solid #8c9fb1;border-radius:5px}button{cursor:pointer;border:1px solid #8c9fb1;background:white;border-radius:5px;padding:8px 14px}button:hover{background:#edf3fc}button:disabled{cursor:default;opacity:.5}:focus-visible{outline:3px solid var(--blue);outline-offset:3px}.axis{display:flex;justify-content:space-between;margin-left:220px;font-size:12px;color:var(--muted)}.timeline{list-style:none;padding:0;margin:8px 0}.span-button{display:grid;grid-template-columns:200px minmax(0,1fr);gap:20px;align-items:center;width:100%;text-align:left;padding:12px 0;border:0;border-bottom:1px solid var(--line);border-radius:0}.span-label{min-width:0;display:grid;gap:2px}.span-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.span-meta{font-size:12px;color:var(--muted)}.track{height:24px;position:relative;background:repeating-linear-gradient(90deg,#e5edf5 0,#e5edf5 1px,transparent 1px,transparent 25%);margin-right:6px}.bar{position:absolute;top:2px;height:20px;background:var(--ok);border-radius:3px;min-width:4px;max-width:100%}.bar.llm{border-top:4px solid var(--blue)}.bar.error{background:var(--error)}.bar.blocked{background:var(--blocked)}.bar.zero{transform:translateX(-2px);border-radius:0}.span-button[aria-expanded="true"]{background:#eaf1fc}.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px}.legend i{display:inline-block;width:10px;height:10px;margin-right:5px;background:var(--ok)}.legend .error{background:var(--error)}.legend .blocked{background:var(--blocked)}.pagination{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.detail{margin-top:20px;border-left:3px solid var(--blue);padding:16px;background:var(--paper)}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 ui-monospace,monospace;margin-bottom:0}.alerts{list-style:none;padding:0;margin:0}.alert{padding:16px 0;border-bottom:1px solid var(--line)}.alert strong{color:var(--blocked)}.alert.block strong{color:var(--error)}time{display:block;color:var(--muted);font-size:12px}.notes{padding-left:20px}.notes li{overflow-wrap:anywhere}footer{margin-top:24px;color:var(--muted);font-size:13px}[hidden]{display:none!important}
-@media(max-width:600px){main{padding:20px 14px 40px}h1{font-size:28px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.metric{padding:14px}.metric dd{font-size:23px}section{padding:16px}.span-button{grid-template-columns:minmax(0,1fr);gap:6px}.axis{margin-left:0}.filters label{flex:1;min-width:110px}.filters .search{flex-basis:100%}}
-</style></head>
-<body><main>
-<header><h1>会话执行时间线</h1><p class="meta">会话：${escape(report.sessionId)}</p><p class="meta">导出时间：${report.exportedAt}</p><p>统计仅覆盖本次快照保留的 ${s.spanCount} 条调用。${report.coverage ? `已丢弃 ${report.coverage.droppedSpans} 条。` : '上游未提供覆盖元数据。'}</p></header>
-<dl class="metrics">
-<div class="metric"><dt>已知费用小计 · USD</dt><dd id="cost">${escape(cost)}</dd><small>${s.unknownLlmCostCount} 次 LLM 费用未知</small></div>
-<div class="metric"><dt>已知总 Token</dt><dd id="tokens">${s.totalTokens}</dd><small>输入 ${s.inputTokens} / 输出 ${s.outputTokens}</small></div>
-<div class="metric"><dt>工具执行成功率</dt><dd id="success">${percent(s.toolSuccessRate)}</dd><small>成功 ${s.successfulToolCount} / 已执行 ${s.executedToolCount}</small></div>
-<div class="metric"><dt>工具拦截次数</dt><dd id="blocked">${s.blockedToolCount}</dd><small>另有 ${s.blockAlertCount} 条阻断告警</small></div>
+<title>dsh-profiler 诊断驾驶舱 · ${escapeHtml(report.sessionId)}</title>
+<style>${COCKPIT_CSS}</style></head>
+<body><div class="shell">
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-icon" aria-hidden="true">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+        <path d="M12.6 2.5c.3 3.2-1.8 4.9-3.1 6.4-1.5 1.7-2.5 3.3-2.5 5.6a5 5 0 0 0 10 0c0-2.6-1.4-4.7-2.8-6.4-.3 1.4-1.1 2.2-2.1 2.6.8-2.4 1.3-5.2.5-8.2Z" fill="#fff" fill-opacity=".95"/>
+        <circle cx="12" cy="15.2" r="2.1" fill="#f59e0b"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <div class="brand-title">
+        <h1>dsh-profiler</h1>
+        <span class="badge indigo">Agent 火焰图与熔断诊断仪</span>
+        <span class="badge ${breakerLevel}"><i class="dot" aria-hidden="true"></i>${breakerBadgeText}</span>
+      </div>
+      <div class="brand-meta">
+        <span>会话 <strong class="mono">${escapeHtml(report.sessionId)}</strong></span>
+        <span>导出 <span class="mono">${report.exportedAt}</span></span>
+        <span>${turnCount} 轮 · ${coverageText}</span>
+      </div>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="theme-toggle" class="btn" type="button">切换浅色主题</button>
+    <button id="copy-md" class="btn" type="button">复制 Markdown</button>
+    <button id="copy-json" class="btn" type="button">复制 JSON</button>
+    <button id="download-json" class="btn primary" type="button">导出 JSON</button>
+  </div>
+</header>
+${bannerHtml}
+<dl class="kpi-grid">
+  <div class="kpi">
+    <div class="kpi-head"><dt>运行总耗时 · Duration</dt><span class="badge neutral">${turnCount} Turns</span></div>
+    <dd>${formatDuration(s.cumulativeDurationMs)}</dd>
+    <div class="split-bar" aria-hidden="true"><span class="split-seg seg-llm" style="width:${llmPct.toFixed(1)}%"></span><span class="split-seg seg-tool" style="width:${toolPct.toFixed(1)}%"></span></div>
+    <div class="kpi-sub">观测跨度 <strong>${s.observedDurationMs === null ? 'N/A' : `${formatMsNum(s.observedDurationMs)} ms`}</strong><br>LLM ${formatMsNum(s.llmDurationMs)} ms (${percent(s.llmDurationRatio)}) · Tool ${formatMsNum(s.toolDurationMs)} ms (${percent(s.toolDurationRatio)})</div>
+  </div>
+  <div class="kpi cost">
+    <div class="kpi-head"><dt>费用估算 · Cost</dt><span class="badge neutral">USD</span></div>
+    <dd id="cost">${escapeHtml(cost)}</dd>
+    ${sparklineSvg}
+    <div class="kpi-sub">已计价 ${s.pricedSpanCount} 次 · 未知费用 LLM ${s.unknownLlmCostCount} 次</div>
+  </div>
+  <div class="kpi tokens">
+    <div class="kpi-head"><dt>Token 与缓存效率</dt><span class="badge indigo">缓存 ${cacheHitRate}</span></div>
+    <dd id="tokens">${s.totalTokens}</dd>
+    <div class="split-bar" aria-hidden="true"><span class="split-seg seg-uncached" style="width:${uncachedPct.toFixed(1)}%"></span><span class="split-seg seg-cache" style="width:${cachePct.toFixed(1)}%"></span><span class="split-seg seg-out" style="width:${outPct.toFixed(1)}%"></span></div>
+    <div class="kpi-sub">输入 ${s.inputTokens}（缓存 ${s.cacheHitTokens}） · 输出 ${s.outputTokens}</div>
+  </div>
+  <div class="kpi health">
+    <div class="kpi-head"><dt>工具执行成功率</dt><span class="badge neutral">${totalToolAttempts} 次请求</span></div>
+    <dd id="success">${percent(s.toolSuccessRate)}</dd>
+    <div class="split-bar" aria-hidden="true"><span class="split-seg seg-ok" style="width:${toolOkPct.toFixed(1)}%"></span><span class="split-seg seg-err" style="width:${toolErrPct.toFixed(1)}%"></span><span class="split-seg seg-blk" style="width:${toolBlkPct.toFixed(1)}%"></span></div>
+    <div class="kpi-sub">成功 ${s.successfulToolCount} · 失败 ${errorToolCount} · 拦截 ${s.blockedToolCount}</div>
+  </div>
+  <div class="kpi breaker ${breakerLevel}">
+    <div class="kpi-head"><dt>死循环与熔断状态</dt><span class="badge ${breakerLevel}">${breakerLevel === 'tripped' ? 'Tripped' : breakerLevel === 'warn' ? 'Warn' : 'Safe'}</span></div>
+    <div class="gauge-wrap"><div><dd id="blocked">${s.blockedToolCount}</dd><div class="kpi-sub">拦截次数 · 告警 ${report.alerts.length} 条</div></div>${gaugeSvg}</div>
+  </div>
 </dl>
-<section aria-labelledby="duration-heading"><h2 id="duration-heading">耗时概览</h2><div class="durations"><p>累计调用 <strong>${s.cumulativeDurationMs} ms</strong></p><p>观测跨度 <strong>${s.observedDurationMs === null ? 'N/A' : `${s.observedDurationMs} ms`}</strong></p><p>LLM ${s.llmDurationMs} ms（${percent(s.llmDurationRatio)}）</p><p>Tool ${s.toolDurationMs} ms（${percent(s.toolDurationRatio)}）</p></div><p class="meta">比例以累计调用耗时为分母。并行调用保持重叠；观测跨度不等于完整会话时长。</p></section>
-<section aria-labelledby="timeline-heading"><h2 id="timeline-heading">执行时间线</h2><p class="meta">按开始时间排列，同一时刻保留原顺序。筛选只影响列表，顶部统计保持完整快照。每页最多 100 条。</p>
-<div class="legend"><span><i></i>ok 成功</span><span><i class="error"></i>error 失败</span><span><i class="blocked"></i>blocked 拦截</span><span>蓝色顶边：LLM；纯色条：Tool</span></div>
-<div class="filters"><label>调用类型<select id="kind"><option value="">全部类型</option><option value="llm">LLM</option><option value="tool">Tool</option></select></label><label>调用状态<select id="status"><option value="">全部状态</option><option value="ok">成功 ok</option><option value="error">失败 error</option><option value="blocked">拦截 blocked</option></select></label><label class="search">名称搜索<input id="name" type="search" placeholder="按名称筛选" autocomplete="off"></label><button id="clear" type="button">清除筛选</button></div>
-<div class="axis"><span>0 ms</span><span id="range"></span></div><ol id="timeline" class="timeline"></ol><p id="empty" hidden></p><div class="pagination"><button id="prev" type="button">上一页</button><span id="count" role="status" aria-live="polite"></span><button id="next" type="button">下一页</button></div><noscript><p>请启用浏览器 JavaScript 查看时间线与筛选；汇总和告警仍可阅读。</p></noscript>
-<div id="detail" class="detail" hidden><h3>调用详情</h3><p class="meta">全部字段均来自当前导出的已清洗记录；时间戳单位为 epoch ms。</p><pre id="detail-text" tabindex="0" aria-label="选中调用详情"></pre></div></section>
-<section aria-labelledby="tools-heading"><h2 id="tools-heading">Top-5 慢工具</h2><p class="meta">按累计执行耗时降序。blocked 不计执行次数和执行耗时。</p>${toolRows ? `<div class="table-wrap"><table><thead><tr><th>工具</th><th>执行</th><th>失败</th><th>拦截</th><th>累计 ms</th><th>最长 ms</th></tr></thead><tbody>${toolRows}</tbody></table></div>` : '<p>暂无工具记录。</p>'}</section>
-<section aria-labelledby="alerts-heading"><h2 id="alerts-heading">告警与熔断记录</h2>${alertRows ? `<ul class="alerts">${alertRows}</ul>` : '<p>暂无告警。</p>'}</section>
-<section aria-labelledby="notes-heading"><h2 id="notes-heading">数据说明</h2><ul class="notes">${report.warnings.map(w => `<li>${escape(w)}</li>`).join('')}<li>缓存 Token ${s.cacheHitTokens} 是输入 Token 的子集，不重复计入总数。</li><li>费用由上游估算；普通工具没有 costUsd 不算未知模型费用。</li><li>零耗时调用显示最小标记，详情仍为 0 ms。无父子关系数据，不推断嵌套调用树。</li><li>所有文本已调用注入的清洗器，实际脱敏覆盖范围取决于团队策略。</li></ul></section>
-<footer>离线报告 · 无外部资源 · schema ${report.schemaVersion}</footer>
-</main><script type="application/json" id="report-data">${data}</script>
-<script>
-(() => {
-  'use strict';
-  const report = JSON.parse(document.getElementById('report-data').textContent);
-  const spans = report.spans.map((span, index) => ({span, index})).sort((a,b) => a.span.startedAt-b.span.startedAt || a.index-b.index);
-  const byId = id => document.getElementById(id);
-  const kind = byId('kind'), status = byId('status'), name = byId('name'), list = byId('timeline');
-  const range = report.summary.observedDurationMs || 0;
-  const start = spans.length ? spans[0].span.startedAt : 0;
-  let page = 0, filtered = spans;
-  const pageSize = 100;
-  byId('range').textContent = range + ' ms';
-  const label = {ok:'成功',error:'失败',blocked:'拦截'};
-  function render() {
-    list.replaceChildren();
-    byId('detail').hidden = true;
-    byId('detail-text').textContent = '';
-    const from = page * pageSize;
-    for (const {span, index} of filtered.slice(from, from + pageSize)) {
-      const row = document.createElement('li');
-      const button = document.createElement('button');
-      button.type = 'button'; button.className = 'span-button'; button.dataset.index = String(index);
-      button.setAttribute('aria-expanded','false'); button.setAttribute('aria-controls','detail');
-      const description = span.kind.toUpperCase() + ' · ' + label[span.status] + ' · ' + span.durationMs + ' ms · 第 ' + span.turnIndex + ' 轮';
-      button.title = span.name + '\\n' + description;
-      button.setAttribute('aria-label',span.name + '，' + description + '，查看详情');
-      const caption = document.createElement('span'); caption.className = 'span-label';
-      const title = document.createElement('span'); title.className = 'span-name'; title.textContent = span.name;
-      const meta = document.createElement('span'); meta.className = 'span-meta'; meta.textContent = description;
-      caption.append(title,meta);
-      const track = document.createElement('span'); track.className = 'track'; track.setAttribute('aria-hidden','true');
-      const bar = document.createElement('span'); bar.className = 'bar ' + span.kind + ' ' + span.status + (span.durationMs === 0 ? ' zero' : '');
-      bar.style.left = (range ? (span.startedAt-start)/range*100 : 0) + '%';
-      bar.style.width = (range ? span.durationMs/range*100 : 0) + '%';
-      track.append(bar); button.append(caption,track); row.append(button); list.append(row);
-      button.addEventListener('click', () => {
-        for (const item of list.querySelectorAll('button')) item.setAttribute('aria-expanded','false');
-        button.setAttribute('aria-expanded','true');
-        byId('detail-text').textContent = JSON.stringify({...span,relativeStartMs:span.startedAt-start},null,2);
-        byId('detail').hidden = false;
-        byId('detail').scrollIntoView({block:'start'});
-        byId('detail-text').focus({preventScroll:true});
-      });
-    }
-    byId('empty').hidden = filtered.length !== 0;
-    byId('empty').textContent = spans.length ? '没有符合条件的调用，请清除或修改筛选。' : '暂无记录。';
-    byId('count').textContent = filtered.length ? (from+1) + '–' + Math.min(from+pageSize,filtered.length) + ' / ' + filtered.length + ' 条（快照共 ' + spans.length + ' 条）' : '0 / ' + spans.length + ' 条';
-    byId('prev').disabled = page === 0;
-    byId('next').disabled = from+pageSize >= filtered.length;
-  }
-  function filter() {
-    const query = name.value.toLocaleLowerCase('zh-CN');
-    filtered = spans.filter(({span}) => (!kind.value || kind.value === span.kind) && (!status.value || status.value === span.status) && span.name.toLocaleLowerCase('zh-CN').includes(query));
-    page = 0; render();
-  }
-  kind.addEventListener('change',filter); status.addEventListener('change',filter); name.addEventListener('input',filter);
-  byId('clear').addEventListener('click',() => {kind.value='';status.value='';name.value='';filter();});
-  byId('prev').addEventListener('click',() => {if(page>0){page--;render();}});
-  byId('next').addEventListener('click',() => {if((page+1)*pageSize<filtered.length){page++;render();}});
-  render();
-})();
-</script></body></html>\n`;
+
+<section class="panel" aria-labelledby="timeline-heading">
+  <div class="panel-head">
+    <div class="panel-title">
+      <h2 id="timeline-heading">执行火焰图与时间线 · Execution Flamegraph</h2>
+      <span class="panel-sub">按轮次分组展示 LLM 与 Tool 耗时分布，悬停查看速览，点击展开详情</span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <div class="segmented" role="group" aria-label="视图模式">
+        <button type="button" data-view="flame" class="active">分层火焰图</button>
+        <button type="button" data-view="flat">平铺瀑布</button>
+      </div>
+      <div class="segmented" role="group" aria-label="时间轴缩放">
+        <button type="button" data-zoom="1" class="active">1x</button>
+        <button type="button" data-zoom="2">2x</button>
+        <button type="button" data-zoom="4">4x</button>
+      </div>
+    </div>
+  </div>
+  <div class="legend">
+    <span class="legend-item"><i class="swatch root"></i>Session 总跨度</span>
+    <span class="legend-item"><i class="swatch turn"></i>Turn 轮次分组</span>
+    <span class="legend-item"><i class="swatch llm"></i>LLM 推理</span>
+    <span class="legend-item"><i class="swatch ok"></i>Tool 成功 (ok)</span>
+    <span class="legend-item"><i class="swatch error"></i>Tool 失败 (error)</span>
+    <span class="legend-item"><i class="swatch blocked"></i>熔断拦截 (blocked)</span>
+  </div>
+  <div class="toolbar">
+    <label class="field">调用类型<select id="kind"><option value="">全部类型</option><option value="llm">LLM</option><option value="tool">Tool</option></select></label>
+    <label class="field">调用状态<select id="status"><option value="">全部状态</option><option value="ok">成功 ok</option><option value="error">失败 error</option><option value="blocked">拦截 blocked</option></select></label>
+    <label class="field">轮次筛选<select id="turn"><option value="">全部轮次</option></select></label>
+    <label class="field">排序方式<select id="sort"><option value="time">按开始时间</option><option value="duration">按耗时降序</option><option value="cost">按费用降序</option></select></label>
+    <label class="field search">关键词搜索（名称 / 参数 / 错误）<input id="name" type="search" placeholder="输入工具名、参数或报错信息..." autocomplete="off"></label>
+    <button id="clear" class="btn" type="button">清除筛选</button>
+  </div>
+  <div class="flame-scroll">
+    <div id="flame-stage" class="flame-stage">
+      <div class="axis-row"><span>调用节点（按 Turn / 开始时间）</span><div id="axis-ticks" class="axis-ticks"><span>0 ms</span><span>${s.observedDurationMs ?? 0} ms</span></div></div>
+      <ol id="timeline" class="timeline"></ol>
+    </div>
+  </div>
+  <p id="empty" class="panel-sub" hidden></p>
+  <div class="pagination">
+    <span id="count" role="status" aria-live="polite"></span>
+    <div class="page-btns"><button id="prev" class="btn" type="button">上一页</button><button id="next" class="btn" type="button">下一页</button></div>
+  </div>
+  <noscript><p class="panel-sub">请启用浏览器 JavaScript 查看交互式火焰图与筛选；顶部汇总、诊断与告警表仍可阅读。</p></noscript>
+  <div id="detail" class="detail" hidden>
+    <div class="detail-head">
+      <div class="detail-title"><h3 id="detail-name">调用详情</h3><span id="detail-badge" class="status-pill ok"></span></div>
+      <div style="display:flex;gap:8px"><button id="detail-copy" class="btn" type="button">复制 JSON</button><button id="detail-close" class="btn" type="button">关闭</button></div>
+    </div>
+    <div id="detail-stats" class="detail-stats"></div>
+    <div id="detail-callouts"></div>
+    <pre id="detail-text" tabindex="0" aria-label="选中调用详情"></pre>
+  </div>
+</section>
+
+<div class="grid-2">
+  <section class="panel" aria-labelledby="chart-heading">
+    <div class="panel-head">
+      <div class="panel-title"><h2 id="chart-heading">每轮趋势分析 · Turn Analytics</h2></div>
+      <div class="segmented" role="group" aria-label="图表切换">
+        <button type="button" data-chart="duration" class="active">耗时分布</button>
+        <button type="button" data-chart="tokens">Token 与缓存</button>
+      </div>
+    </div>
+    <div id="chart-box" class="chart-box"></div>
+    <div id="chart-legend" class="chart-legend"></div>
+  </section>
+  <section class="panel" aria-labelledby="diag-heading">
+    <div class="panel-head"><div class="panel-title"><h2 id="diag-heading">自动诊断摘要 · Diagnostic Insights</h2></div></div>
+    <ul class="diag-list">${diagnosticsHtml}</ul>
+  </section>
+</div>
+
+<section class="panel" aria-labelledby="log-heading">
+  <div class="panel-head">
+    <div class="panel-title"><h2 id="log-heading">全链路采集明细 · Lifecycle Trace Logs</h2><span class="panel-sub">点击任意一行可在上方详情抽屉查看完整脱敏载荷</span></div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>轮次</th><th>相对时间</th><th>类型</th><th>调用名称</th><th>耗时</th><th>Token (In/Out)</th><th>费用</th><th>状态</th><th>参数 / 诊断摘要</th></tr></thead>
+      <tbody id="trace-log-body"></tbody>
+    </table>
+  </div>
+  <p id="log-empty" class="panel-sub" hidden>当前筛选条件下暂无调用记录。</p>
+</section>
+
+<div class="grid-2">
+  <section class="panel" aria-labelledby="tools-heading">
+    <div class="panel-head"><div class="panel-title"><h2 id="tools-heading">Top-5 慢工具排行</h2><span class="panel-sub">按累计执行耗时降序（blocked 不计耗时）</span></div></div>
+    ${toolRows ? `<div class="table-wrap"><table><thead><tr><th>工具</th><th>执行</th><th>失败</th><th>拦截</th><th>累计 ms</th><th>最长 ms</th></tr></thead><tbody>${toolRows}</tbody></table></div>` : '<p class="panel-sub">暂无工具执行记录。</p>'}
+  </section>
+  <section class="panel" aria-labelledby="alerts-heading">
+    <div class="panel-head"><div class="panel-title"><h2 id="alerts-heading">告警与熔断时间轴</h2><span class="panel-sub">实时记录 loop-guard / budget-limit / context-bloat</span></div></div>
+    ${alertRows ? `<ul class="alerts">${alertRows}</ul>` : '<p class="panel-sub">暂无告警或熔断记录。</p>'}
+  </section>
+</div>
+
+<section class="panel" aria-labelledby="notes-heading">
+  <div class="panel-head"><div class="panel-title"><h2 id="notes-heading">数据口径与安全说明</h2></div></div>
+  <ul class="notes">${report.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}<li>缓存 Token ${s.cacheHitTokens} 是输入 Token 的子集，不重复计入总 Token。</li><li>费用由插件按定价表估算；普通工具缺少 costUsd 不算未知模型费用。</li><li>火焰图按真实 turnIndex 分组并按开始时间对齐，不臆测未采集的父子嵌套关系；零耗时调用保留最小可见标记。</li><li>所有文本字段已通过注入的脱敏清洗器处理，离线单文件零外部请求。</li></ul>
+</section>
+<footer><span>dsh-profiler 离线诊断驾驶舱 · 无外部资源依赖 · strict CSP</span><span>schema ${report.schemaVersion}</span></footer>
+</div>
+<div id="tooltip" class="tooltip" hidden role="tooltip"></div>
+<div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+<script type="application/json" id="report-data">${data}</script>
+<script>${COCKPIT_SCRIPT}</script>
+</body></html>\n`;
   }
 }
