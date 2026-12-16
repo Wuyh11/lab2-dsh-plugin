@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { apply } from '../src/index.js';
+import { apply, createDefaultRuntime, resolveConfig } from '../src/index.js';
+import { withProfilerTools } from '../src/tools/ProfilerTools.js';
 import { MockCordisContext } from './helpers/MockCordisContext.js';
 
 test('mock middleware cascades in order and deny short-circuits tool execution', async () => {
@@ -46,4 +47,54 @@ test('context disposal reverses plugin registrations and stops interception', as
   assert.equal(handle.active, false);
   assert.deepEqual(await ctx.preExecute({ tool: 'shell' }), { kind: 'allow' });
   assert.equal(intercepted, 1);
+});
+
+test('parallel sessions isolate loop and budget state; approved reset restores only its session', async () => {
+  const ctx = new MockCordisContext();
+  const config = resolveConfig({ budget: { warnUsd: 0.1, maxUsd: 0.5 }, contextWindowTokens: 1_000_000 });
+  const runtime = createDefaultRuntime(config);
+  const modules = withProfilerTools(runtime, { async write() { /* no export in this scenario */ } },
+    ({ sessionId }) => sessionId === 'a');
+  const handle = apply(ctx, config, modules);
+  const run = (sessionId: string, attempt: number) => ctx.execute(
+    { sessionId, tool: 'search', args: { query: sessionId, attempt: sessionId === 'a' ? 1 : attempt } },
+    async () => `result-${sessionId}`,
+  );
+  await Promise.all([run('a', 0), run('b', 0)]);
+  await Promise.all([run('a', 1), run('b', 1)]);
+  assert.equal((await run('a', 2) as { kind: string }).kind, 'deny');
+  assert.equal(await run('b', 2), 'result-b');
+  assert.equal(runtime.store.getSessionSnapshot('a').toolBlockedCount, 1);
+  assert.equal(runtime.store.getSessionSnapshot('b').toolBlockedCount, 0);
+  assert.equal(runtime.store.getSessionSnapshot('b').toolCallCount, 3);
+
+  await ctx.llmResponse({ sessionId: 'a', model: 'deepseek-chat', durationMs: 1,
+    usage: { inputTokens: 400_000, outputTokens: 0 } });
+  assert.deepEqual(await ctx.preExecute({ sessionId: 'a', tool: 'other' }), { kind: 'allow' });
+  assert.equal(await run('b', 3), 'result-b');
+  assert.equal(runtime.store.getSessionSnapshot('a').alerts.filter(alert => alert.rule === 'budget-limit' && alert.level === 'warn').length, 1);
+  assert.equal(runtime.store.getSessionSnapshot('b').alerts.filter(alert => alert.rule === 'budget-limit').length, 0);
+
+  await ctx.invokeTool('profiler_reset', {}, 'a');
+  assert.equal(runtime.store.getSessionSnapshot('a').spans.length, 0);
+  assert.equal(runtime.store.getSessionSnapshot('b').toolCallCount, 4);
+  assert.equal(await run('a', 4), 'result-a');
+  handle.dispose();
+  assert.equal(ctx.listenerCount(), 0);
+  assert.equal(ctx.registeredTools.size, 0);
+  assert.equal(await run('a', 5), 'result-a');
+});
+
+test('default runtime hard-blocks budget while allowing diagnostic pre-execution after denial', async () => {
+  const ctx = new MockCordisContext();
+  const handle = apply(ctx, { budget: { warnUsd: 0.1, maxUsd: 0.2 } });
+  await ctx.llmResponse({ sessionId: 'costly', model: 'deepseek-chat', durationMs: 1,
+    usage: { inputTokens: 1_000_000, outputTokens: 0 } });
+  let ran = false;
+  const result = await ctx.execute({ sessionId: 'costly', tool: 'shell' }, async () => { ran = true; return 'done'; });
+  assert.equal((result as { kind: string }).kind, 'deny');
+  assert.equal(ran, false);
+  assert.ok(handle.getSessionSnapshot?.('costly').alerts.some(alert => alert.rule === 'budget-limit' && alert.level === 'block'));
+  assert.deepEqual(await ctx.preExecute({ sessionId: 'costly', tool: 'profiler_summary' }), { kind: 'allow' });
+  handle.dispose();
 });
