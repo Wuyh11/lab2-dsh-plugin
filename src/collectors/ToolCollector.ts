@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { extractToolResultError } from '../dsh-adapter.js';
 import { createArgsPreview, hashArgs, redactSensitive } from '../redact.js';
 import { TraceStore } from '../store/TraceStore.js';
 import type { ToolExecutionEvent, TraceSpan } from '../types.js';
@@ -63,7 +64,12 @@ export class ToolCollector {
 
     try {
       const result = await next();
-      record('ok');
+      const normalizedError = extractToolResultError(result);
+      if (normalizedError !== undefined) {
+        record('error', normalizedError);
+      } else {
+        record('ok');
+      }
       return result;
     } catch (error) {
       record('error', error);

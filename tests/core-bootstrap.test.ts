@@ -13,14 +13,18 @@ import {
   ProfilerTools,
   REDACTED_PLACEHOLDER,
   apply,
+  convertDshLlmUsage,
   createArgsPreview,
   createDefaultRuntime,
   estimateTextTokens,
+  extractToolResultError,
   hashArgs,
   name,
+  normalizeToolExecution,
   redactSensitive,
   resolveConfig,
   withProfilerTools,
+  wrapLlmStream,
   type CordisLikeContext,
   type Disposable,
   type LlmResponseEvent,
@@ -395,4 +399,91 @@ test('public entrypoint exports reporters and withProfilerTools for full end-to-
     ctx.dispose();
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test('DSH host adapter normalizes native ToolExecution, ToolExecutionFailure, and llm/stream usage', async () => {
+  // 1. Native @deepseek-ai/dsh-tools ToolExecution shape
+  const normalized = normalizeToolExecution({
+    name: 'bash',
+    arguments: { cmd: 'npm test', token: 'sk-1234567890abcdef' },
+    agent: { session: { id: 'real-dsh-session-1' } },
+  });
+  assert.equal(normalized.tool, 'bash');
+  assert.equal(normalized.sessionId, 'real-dsh-session-1');
+  assert.deepEqual(normalized.args, { cmd: 'npm test', token: 'sk-1234567890abcdef' });
+
+  // 2. Normalized ToolExecutionFailure ({ isError: true })
+  assert.equal(extractToolResultError({ isError: false, value: 'ok' }), undefined);
+  assert.equal(
+    extractToolResultError({ isError: true, error: { message: 'exit code 1' }, content: [] }),
+    'exit code 1',
+  );
+
+  // 3. Disjoint @deepseek-ai/dsh-llm TokenUsage conversion
+  const converted = convertDshLlmUsage({
+    inputTokens: 600_000,
+    cacheReadTokens: 400_000,
+    outputTokens: 100_000,
+  });
+  assert.deepEqual(converted, {
+    inputTokens: 1_000_000,
+    outputTokens: 100_000,
+    cacheHitTokens: 400_000,
+  });
+
+  // 4. wrapLlmStream passes through all chunks and records converted usage & finish status
+  const recorded: LlmResponseEvent[] = [];
+  let nowTick = 1_000;
+  const wrapped = wrapLlmStream(
+    { model: 'deepseek-flash', sessionId: 'real-dsh-session-1' },
+    () => ({
+      async *[Symbol.asyncIterator]() {
+        nowTick += 50;
+        yield { type: 'text-delta', index: 0, text: 'hello' };
+        nowTick += 70;
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 300, cacheReadTokens: 200, outputTokens: 50 },
+        };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    }),
+    (event) => {
+      recorded.push(event);
+    },
+    () => nowTick,
+    new Map(),
+  );
+
+  const chunks: unknown[] = [];
+  for await (const chunk of wrapped) {
+    chunks.push(chunk);
+  }
+  assert.equal(chunks.length, 3);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]!.sessionId, 'real-dsh-session-1');
+  assert.equal(recorded[0]!.model, 'deepseek-flash');
+  assert.equal(recorded[0]!.durationMs, 120);
+  assert.equal(recorded[0]!.status, 'ok');
+  assert.deepEqual(recorded[0]!.usage, {
+    inputTokens: 500,
+    outputTokens: 50,
+    cacheHitTokens: 200,
+  });
+
+  // 5. ToolCollector records { isError: true } results as error spans and preserves original return value
+  const ctx = new MockCordisContext();
+  const handle = apply(ctx, { loopGuard: { maxConsecutiveRepeats: 3, action: 'deny' } });
+  const failResult = { isError: true, error: { message: 'timeout 504' }, content: [] };
+  const returned = await ctx.execute(
+    { tool: 'web_search', sessionId: 'real-dsh-session-1', args: { q: 'a' } },
+    async () => failResult,
+  );
+  assert.equal(returned, failResult);
+  const snap = handle.getSessionSnapshot!('real-dsh-session-1');
+  assert.equal(snap.toolCallCount, 1);
+  assert.equal(snap.toolErrorCount, 1);
+  assert.equal(snap.spans[0]!.status, 'error');
+  assert.equal(snap.spans[0]!.errorMessage, 'timeout 504');
+  handle.dispose();
 });
